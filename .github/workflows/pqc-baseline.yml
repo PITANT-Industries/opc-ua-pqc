@@ -52,4 +52,9 @@ jobs:
             -R '^check_(pqc_service_wire|pqc_kem|pqc_trust|pqc_open_channel|encryption_aes256sha256rsapss)$'
 
       - name: Read from the dual-policy server with an upstream v1.5.10 client
+        # Git runs as the container user and checkout is owned by the runner.
+        env:
+          GIT_CONFIG_COUNT: 1
+          GIT_CONFIG_KEY_0: safe.directory
+          GIT_CONFIG_VALUE_0: ${{ github.workspace }}
         run: python3 tests/pqc-live/stock/run.py
