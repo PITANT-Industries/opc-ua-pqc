@@ -10,7 +10,7 @@ python3 tests/pqc-vectors/opening/check_opening.py --openssl openssl
 python3 tests/pqc-vectors/traffic/check_msg.py
 ```
 
-To check fresh ML-KEM exchanges and round-trip the fixture service bodies through open62541's native codec, install the [classical unit-test build dependencies](../../doc/pqc-project.md#running-the-initial-checks) and OpenSSL 3.5+ development headers. The build switch makes the experimental policy available for explicit registration. See the [live Issue demonstration](../../doc/pqc-issue.md) for the TCP exchange.
+To check fresh ML-KEM exchanges and round-trip the fixture service bodies through open62541's native codec, install the [classical unit-test build dependencies](../../doc/pqc-project.md#running-the-initial-checks) and OpenSSL 3.5+ development headers. The build switch makes the experimental policy available for explicit registration. See the [live SecureChannel demonstration](../../doc/pqc-issue.md) for the TCP exchange, protected discovery and renewal.
 
 ```sh
 cmake -S . -B build/pqc-native -DCMAKE_BUILD_TYPE=Debug \

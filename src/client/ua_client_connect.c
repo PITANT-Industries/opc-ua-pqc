@@ -646,16 +646,23 @@ processOPNResponse(UA_Client *client, const UA_ByteString *message) {
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
     const UA_SecurityPolicy *sp = client->channel.securityPolicy;
     if(UA_SecurityPolicy_isPqcIssue(sp)) {
-        if(offset != message->length || client->channel.state != UA_SECURECHANNELSTATE_OPN_SENT ||
+        UA_EventLoop *el = client->config.eventLoop;
+        UA_Boolean expired = client->channel.state == UA_SECURECHANNELSTATE_OPEN &&
+            UA_SecureChannel_checkTimeout(&client->channel, el->dateTime_nowMonotonic(el));
+        if(offset != message->length ||
+           (client->channel.state != UA_SECURECHANNELSTATE_OPN_SENT &&
+            client->channel.state != UA_SECURECHANNELSTATE_OPEN) ||
+           expired ||
+           client->channel.renewState != UA_SECURECHANNELRENEWSTATE_SENT ||
            response.responseHeader.serviceResult != UA_STATUSCODE_GOOD ||
-           response.responseHeader.requestHandle != client->requestId ||
+           response.responseHeader.requestHandle != client->pqcOpenRequestId ||
            response.serverProtocolVersion != 0 ||
            response.securityToken.channelId != client->channel.securityToken.channelId ||
-           response.securityToken.tokenId == 0 || response.securityToken.revisedLifetime == 0 ||
+           response.securityToken.tokenId == 0 ||
+           response.securityToken.tokenId == client->channel.securityToken.tokenId ||
+           response.securityToken.revisedLifetime == 0 ||
            response.serverNonce.length != sp->nonceLength)
             res = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-        else
-            res = sp->decapsulateNonce(sp, client->channel.channelContext, &response.serverNonce);
         if(res != UA_STATUSCODE_GOOD) {
             UA_OpenSecureChannelResponse_clear(&response);
             setConnectStatus(client, UA_STATUSCODE_BADSECURITYCHECKSFAILED);
@@ -683,6 +690,20 @@ processOPNResponse(UA_Client *client, const UA_ByteString *message) {
         return;
     }
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp)) {
+        res = sp->decapsulateNonce(sp, client->channel.channelContext, &response.serverNonce);
+        if(res == UA_STATUSCODE_GOOD)
+            res = sp->pqcInstallToken(sp, client->channel.channelContext,
+                                     response.securityToken.tokenId);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_OpenSecureChannelResponse_clear(&response);
+            setConnectStatus(client, UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+            return;
+        }
+    }
+#endif
+
     /* Move the nonce out of the response */
     UA_ByteString_clear(&client->channel.remoteNonce);
     client->channel.remoteNonce = response.serverNonce;
@@ -700,8 +721,8 @@ processOPNResponse(UA_Client *client, const UA_ByteString *message) {
     UA_EventLoop *el = client->config.eventLoop;
     UA_DateTime wallClockNow = el->dateTime_now(el);
     UA_ChannelSecurityToken *st = &client->channel.securityToken;
-    if(wallClockNow - st->createdAt >= UA_DATETIME_SEC * 10 ||
-       wallClockNow - st->createdAt <= -UA_DATETIME_SEC * 10)
+    if(st->createdAt <= wallClockNow - UA_DATETIME_SEC * 10 ||
+       st->createdAt >= wallClockNow + UA_DATETIME_SEC * 10)
         UA_LOG_WARNING_CHANNEL(client->config.logging, &client->channel,
                                "The \"CreatedAt\" timestamp of the received "
                                "ChannelSecurityToken does not match "
@@ -720,12 +741,14 @@ processOPNResponse(UA_Client *client, const UA_ByteString *message) {
         (UA_DateTime) (response.securityToken.revisedLifetime *
                        (UA_Double) UA_DATETIME_MSEC * 0.75);
 
-    /* Compute the new local keys. The remote keys are updated when a message
-     * with the new SecurityToken is received. */
-    if(UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy))
-        client->channel.renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
-    else
+    /* The experimental token already has both directional keys. Others
+     * update the remote keys when a message selects the new token. */
+    if(UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy)) {
+        if(client->channel.altSecurityToken.tokenId == 0)
+            client->channel.renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
+    } else {
         res = UA_SecureChannel_generateLocalKeys(&client->channel);
+    }
     if(res != UA_STATUSCODE_GOOD) {
         UA_OpenSecureChannelResponse_clear(&response);
         setConnectStatus(client, res);
@@ -755,8 +778,6 @@ static UA_StatusCode
 sendOPNAsync(UA_Client *client, UA_Boolean renew) {
     if(!UA_SecureChannel_isConnected(&client->channel))
         return UA_STATUSCODE_BADINTERNALERROR;
-    if(renew && UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy))
-        return UA_STATUSCODE_BADNOTSUPPORTED;
 
     UA_StatusCode res = UA_SecureChannel_generateLocalNonce(&client->channel);
     if(res != UA_STATUSCODE_GOOD)
@@ -768,7 +789,8 @@ sendOPNAsync(UA_Client *client, UA_Boolean renew) {
     UA_OpenSecureChannelRequest opnSecRq;
     UA_OpenSecureChannelRequest_init(&opnSecRq);
     opnSecRq.requestHeader.timestamp = el->dateTime_now(el);
-    opnSecRq.requestHeader.authenticationToken = client->authenticationToken;
+    if(!UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy))
+        opnSecRq.requestHeader.authenticationToken = client->authenticationToken;
     opnSecRq.securityMode = client->channel.securityMode;
     opnSecRq.clientNonce = client->channel.localNonce;
     opnSecRq.requestedLifetime = client->config.secureChannelLifeTime;
@@ -784,8 +806,12 @@ sendOPNAsync(UA_Client *client, UA_Boolean renew) {
 
     /* Prepare the entry for the linked list */
     UA_UInt32 requestId = ++client->requestId;
-    if(UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy))
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy)) {
+        client->pqcOpenRequestId = requestId;
         opnSecRq.requestHeader.requestHandle = requestId;
+    }
+#endif
 
     /* Send the OPN message */
     UA_LOG_DEBUG(client->config.logging, UA_LOGCATEGORY_SECURECHANNEL,
@@ -817,6 +843,25 @@ __Client_renewSecureChannel(UA_Client *client) {
     UA_EventLoop *el = client->config.eventLoop;
     UA_DateTime now = el->dateTime_nowMonotonic(el);
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    UA_SecureChannel *channel = &client->channel;
+    const UA_SecurityPolicy *pqcPolicy = channel->securityPolicy;
+    if(UA_SecurityPolicy_isPqcIssue(pqcPolicy) && channel->state == UA_SECURECHANNELSTATE_OPEN) {
+        if(UA_SecureChannel_checkTimeout(channel, now)) {
+            UA_SecureChannel_shutdown(channel, UA_SHUTDOWNREASON_TIMEOUT);
+            setConnectStatus(client, UA_STATUSCODE_BADSECURECHANNELCLOSED);
+            return UA_STATUSCODE_BADSECURECHANNELCLOSED;
+        }
+        /* While the server can still send with the old token, retain both
+         * tokens and their accounting through completion of the rollover. */
+        if(channel->renewState == UA_SECURECHANNELRENEWSTATE_NEWTOKEN_CLIENT)
+            return UA_STATUSCODE_GOODCALLAGAIN;
+        if(pqcPolicy->pqcTokenNeedsRenewal(pqcPolicy, channel->channelContext,
+                                          channel->securityToken.tokenId))
+            client->nextChannelRenewal = now;
+    }
+#endif
+
     /* Check if OPN has been sent or the SecureChannel is still valid */
     if(client->channel.state != UA_SECURECHANNELSTATE_OPEN ||
        client->channel.renewState == UA_SECURECHANNELRENEWSTATE_SENT ||
@@ -832,8 +877,7 @@ __Client_renewSecureChannel(UA_Client *client) {
 UA_StatusCode
 UA_Client_renewSecureChannel(UA_Client *client) {
     lockClient(client);
-    UA_StatusCode res = UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy) ?
-        UA_STATUSCODE_BADNOTSUPPORTED : __Client_renewSecureChannel(client);
+    UA_StatusCode res = __Client_renewSecureChannel(client);
     unlockClient(client);
     return res;
 }
@@ -1898,8 +1942,8 @@ initSecurityPolicy(UA_Client *client) {
     UA_SecurityPolicy *sp = getSecurityPolicy(client, secPolicyUri);
 
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
-    /* This stage implements Issue only. Require a provisioned destination
-     * even on reconnect; discovery cannot authorize the new policy or key. */
+    /* Require a provisioned destination. Discovery cannot authorize the new
+     * policy or key. */
     UA_ClientConfig *cc = &client->config;
     static const UA_String pqcUri = UA_STRING_STATIC(UA_PQC_ISSUE_POLICY_URI);
     UA_Boolean requirePqc = UA_String_equal(&cc->securityPolicyUri, &pqcUri);
@@ -1921,8 +1965,8 @@ initSecurityPolicy(UA_Client *client) {
            UA_CertificateUtils_verifyApplicationUri(
                &sp->localCertificate, &cc->clientDescription.applicationUri) != UA_STATUSCODE_GOOD)
             return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
-        /* The supplied endpoint is authoritative. A noSession client must not
-         * send FindServers or GetEndpoints over the Issue-only channel. */
+        /* The supplied endpoint is authoritative. Discovery cannot replace
+         * the configured endpoint. */
         UA_String_clear(&client->discoveryUrl);
         UA_StatusCode urlStatus = UA_String_copy(&ep->endpointUrl, &client->discoveryUrl);
         if(urlStatus != UA_STATUSCODE_GOOD)
@@ -2151,6 +2195,14 @@ verifyClientSecureChannelHeader(void *application, UA_SecureChannel *channel,
         return res;
     }
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp) && channel->state == UA_SECURECHANNELSTATE_OPEN) {
+        UA_CertificateGroup *group = &client->config.certificateVerification;
+        if(group->verifyCertificate(group, &asymHeader->senderCertificate) != UA_STATUSCODE_GOOD)
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    }
+#endif
+
     return UA_STATUSCODE_GOOD;
 }
 
@@ -2306,20 +2358,14 @@ __Client_networkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
                      "Processing the message returned the error code %s",
                      UA_StatusCode_name(res));
 
-        /* If processing the buffer fails before the SecureChannel has opened,
-         * then the client cannot recover. Set the connectStatus to reflect
-         * this. The application is notified when the socket has closed. */
-        if(client->channel.state != UA_SECURECHANNELSTATE_OPEN)
+        /* Surface failures of the initial exchange and of PQ channel records.
+         * An established classical channel can still use its configured
+         * reconnect policy. */
+        UA_Boolean pqc = UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy);
+        if(pqc || client->channel.state != UA_SECURECHANNELSTATE_OPEN)
             setConnectStatus(client, res);
-
-        /* Close the SecureChannel, but don't notify the client right away.
-         * Return immediately. notifyClientState will be called in the next
-         * callback from the ConnectionManager when the connection closes with a
-         * StatusCode.
-         *
-         * If the connectStatus is still good (the SecureChannel was fully
-         * opened before), then a reconnect is attempted. */
-        closeSecureChannel(client);
+        else
+            closeSecureChannel(client);
         unlockClient(client);
         return;
     }
@@ -2328,6 +2374,11 @@ __Client_networkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
     /* Trigger the next action from our end to fully open up the connection */
     if(!isFullyConnected(client))
         connectActivity(client);
+    /* Incoming protected chunks can reach a renewal threshold even when the
+     * application is idle. Check promptly after processing the receive batch. */
+    if(UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy) &&
+       client->connectStatus == UA_STATUSCODE_GOOD)
+        __Client_renewSecureChannel(client);
     notifyClientState(client);
     unlockClient(client);
 }
@@ -2876,6 +2927,12 @@ closeSecureChannel(UA_Client *client) {
                          "Closing the channel");
 
     disconnectListenSockets(client);
+
+    if(UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy) &&
+       client->connectStatus != UA_STATUSCODE_GOOD) {
+        UA_SecureChannel_shutdown(&client->channel, UA_SHUTDOWNREASON_SECURITYREJECT);
+        return;
+    }
 
     /* Send CLO if the SecureChannel is open */
     if(client->channel.state == UA_SECURECHANNELSTATE_OPEN) {

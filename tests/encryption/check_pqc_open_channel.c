@@ -5,6 +5,7 @@
 #include <open62541/plugin/certificategroup_default.h>
 #include <open62541/plugin/securitypolicy_pqc.h>
 #include "client/ua_client_internal.h"
+#include "server/ua_server_internal.h"
 #include "pqc_policy.h"
 #include <check.h>
 #include <stdlib.h>
@@ -17,15 +18,21 @@
 
 #include "../pqc-live/issue_identity.h"
 
-static UA_Client *client;
+static UA_Client *client, *secondClient;
 static UA_Server *server;
 static Identity clientId, serverId;
 static UA_Boolean started;
 static UA_SecurityPolicy *serverPolicy;
 static UA_SecurityPolicySignatureAlgorithm originalSig;
-static UA_ByteString receivedRequest, receivedResponse;
+static UA_ByteString receivedRequest, receivedResponse, renewedRequest, renewedResponse;
 static const PqcOpenChannel *clientChannel, *serverChannel;
 static const UA_String url = UA_STRING_STATIC(TEST_URL);
+typedef struct {
+    UA_Boolean done;
+    UA_StatusCode status;
+    size_t matchingEndpoints;
+} DiscoveryResult;
+static DiscoveryResult discovery, secondDiscovery;
 
 static UA_TrustListDataType
 trust(UA_ByteString *certs, size_t count) {
@@ -47,6 +54,23 @@ checkOpenedPolicy(UA_Client *c, UA_SecureChannelState state, UA_SessionState ses
         ck_assert_ptr_nonnull(c->channel.securityPolicy);
         ck_assert(UA_String_equal(&required, &c->channel.securityPolicy->policyUri));
     }
+}
+
+static UA_Client *
+newClient(void) {
+    UA_Client *c = UA_Client_new();
+    ck_assert_ptr_nonnull(c);
+    UA_ClientConfig *cc = UA_Client_getConfig(c);
+    cc->timeout = 2000;
+    cc->noReconnect = true;
+    cc->stateCallback = checkOpenedPolicy;
+    cc->secureChannelLifeTime = 600000;
+    UA_String_clear(&cc->clientDescription.applicationUri);
+    GOOD(UA_String_copy(&clientId.binding.applicationUri, &cc->clientDescription.applicationUri));
+    UA_NodeId group = UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    UA_TrustListDataType list = trust(&serverId.binding.certificate, 1);
+    GOOD(UA_CertificateGroup_Memorystore(&cc->certificateVerification, &group, &list, cc->logging, NULL));
+    return c;
 }
 
 static void
@@ -73,27 +97,22 @@ setup(void) {
     server = UA_Server_newWithConfig(&sc);
     ck_assert_ptr_nonnull(server);
 
-    client = UA_Client_new();
-    ck_assert_ptr_nonnull(client);
-    UA_ClientConfig *cc = UA_Client_getConfig(client);
-    cc->timeout = 2000;
-    cc->noReconnect = true;
-    cc->stateCallback = checkOpenedPolicy;
-    cc->secureChannelLifeTime = 600000;
-    UA_String_clear(&cc->clientDescription.applicationUri);
-    GOOD(UA_String_copy(&clientId.binding.applicationUri, &cc->clientDescription.applicationUri));
-    list = trust(&serverId.binding.certificate, 1);
-    GOOD(UA_CertificateGroup_Memorystore(&cc->certificateVerification, &group, &list, cc->logging, NULL));
+    client = newClient();
+    secondClient = NULL;
 }
 
 static void
 teardown(void) {
     UA_Client_delete(client);
+    if(secondClient)
+        UA_Client_delete(secondClient);
     if(started)
         UA_Server_run_shutdown(server);
     UA_Server_delete(server);
     UA_ByteString_clear(&receivedRequest);
     UA_ByteString_clear(&receivedResponse);
+    UA_ByteString_clear(&renewedRequest);
+    UA_ByteString_clear(&renewedResponse);
     clearIdentity(&clientId);
     clearIdentity(&serverId);
 }
@@ -124,6 +143,8 @@ observeVerifiedOpening(const UA_SecurityPolicy *sp, void *ctx, const UA_ByteStri
     else
         clientChannel = (const PqcOpenChannel *)ctx;
     UA_ByteString *wire = atServer ? &receivedRequest : &receivedResponse;
+    if(wire->data)
+        wire = atServer ? &renewedRequest : &renewedResponse;
     ck_assert_ptr_null(wire->data);
     GOOD(UA_ByteString_allocBuffer(wire, message->length + sig->length));
     memcpy(wire->data, message->data, message->length);
@@ -146,19 +167,97 @@ observePqc(UA_SecurityPolicy *policies, size_t count) {
 }
 
 static UA_StatusCode
-connectChannel(void) {
-    GOOD(UA_Server_run_startup(server));
-    started = true;
-    UA_StatusCode rc = UA_Client_connectSecureChannelAsync(client, TEST_URL);
+connectClientChannel(UA_Client *c) {
+    UA_StatusCode rc = UA_Client_connectSecureChannelAsync(c, TEST_URL);
     UA_SecureChannelState state = UA_SECURECHANNELSTATE_CLOSED;
     UA_DateTime deadline = UA_DateTime_nowMonotonic() + 4 * UA_DATETIME_SEC;
     while(rc == UA_STATUSCODE_GOOD && state != UA_SECURECHANNELSTATE_OPEN) {
         ck_assert_msg(UA_DateTime_nowMonotonic() < deadline, "no terminal OPN result");
         UA_Server_run_iterate(server, false);
-        UA_Client_run_iterate(client, 5);
-        UA_Client_getState(client, &state, NULL, &rc);
+        UA_Client_run_iterate(c, 5);
+        UA_Client_getState(c, &state, NULL, &rc);
     }
     return rc;
+}
+
+static UA_StatusCode
+connectChannel(void) {
+    GOOD(UA_Server_run_startup(server));
+    started = true;
+    return connectClientChannel(client);
+}
+
+static UA_SecureChannel *
+findServerChannel(UA_UInt32 channelId) {
+    UA_SecureChannel *channel;
+    TAILQ_FOREACH(channel, &server->channels, serverEntry) {
+        if(channel->securityToken.channelId == channelId)
+            return channel;
+    }
+    ck_abort_msg("server channel context not found");
+    return NULL;
+}
+
+static void
+receiveEndpoints(UA_Client *c, void *context, UA_UInt32 responseId, void *message) {
+    (void)c;
+    (void)responseId;
+    DiscoveryResult *result = (DiscoveryResult *)context;
+    UA_GetEndpointsResponse *response = (UA_GetEndpointsResponse *)message;
+    UA_String uri = UA_STRING(UA_PQC_ISSUE_POLICY_URI);
+    for(size_t i = 0; i < response->endpointsSize; ++i) {
+        const UA_EndpointDescription *endpoint = &response->endpoints[i];
+        if(UA_String_equal(&uri, &endpoint->securityPolicyUri) &&
+           UA_String_equal(&serverId.binding.applicationUri, &endpoint->server.applicationUri) &&
+           UA_ByteString_equal(&serverId.binding.certificate, &endpoint->serverCertificate) &&
+           endpoint->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
+            result->matchingEndpoints++;
+    }
+    result->status = response->responseHeader.serviceResult;
+    result->done = true;
+}
+
+static void
+iterateOpenChannel(UA_Client *c) {
+    GOOD(UA_Client_run_iterate(c, 5));
+    UA_SecureChannelState state;
+    UA_SessionState session;
+    UA_StatusCode status;
+    UA_Client_getState(c, &state, &session, &status);
+    GOOD(status);
+    ck_assert_uint_eq(state, UA_SECURECHANNELSTATE_OPEN);
+    ck_assert_uint_eq(session, UA_SESSIONSTATE_CLOSED);
+}
+
+static void
+requestEndpoints(UA_Client *c, DiscoveryResult *result) {
+    memset(result, 0, sizeof(*result));
+    UA_GetEndpointsRequest request;
+    UA_GetEndpointsRequest_init(&request);
+    request.endpointUrl = url;
+    GOOD(__UA_Client_AsyncService(c, &request, &UA_TYPES[UA_TYPES_GETENDPOINTSREQUEST],
+                                 receiveEndpoints, &UA_TYPES[UA_TYPES_GETENDPOINTSRESPONSE],
+                                 result, NULL));
+}
+
+static void
+getEndpoints(void) {
+    requestEndpoints(client, &discovery);
+    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 4 * UA_DATETIME_SEC;
+    while(!discovery.done) {
+        ck_assert_msg(UA_DateTime_nowMonotonic() < deadline, "no protected GetEndpoints result");
+        UA_Server_run_iterate(server, false);
+        iterateOpenChannel(client);
+    }
+    GOOD(discovery.status);
+    ck_assert_uint_eq(discovery.matchingEndpoints, 1);
+}
+
+static void
+assertMatchingKeys(const UA_PqcTrafficKeys *cl, const UA_PqcTrafficKeys *sv) {
+    ck_assert(CRYPTO_memcmp(cl->clientToServer, sv->clientToServer, sizeof(cl->clientToServer)) == 0);
+    ck_assert(CRYPTO_memcmp(cl->serverToClient, sv->serverToClient, sizeof(cl->serverToClient)) == 0);
+    ck_assert(CRYPTO_memcmp(cl->clientToServer, cl->serverToClient, sizeof(cl->clientToServer)) != 0);
 }
 
 START_TEST(open_mutually_authenticated_channel) {
@@ -189,15 +288,186 @@ START_TEST(open_mutually_authenticated_channel) {
     ck_assert_ptr_eq(client->channel.channelContext, clientChannel);
     ck_assert_uint_eq(clientChannel->state, PQC_OPEN_KEYS_READY);
     ck_assert_uint_eq(serverChannel->state, PQC_OPEN_SERVER_SENT);
-    const UA_PqcTrafficKeys *cl = &clientChannel->traffic, *sv = &serverChannel->traffic;
-    ck_assert(CRYPTO_memcmp(cl->clientToServer, sv->clientToServer, sizeof(cl->clientToServer)) == 0);
-    ck_assert(CRYPTO_memcmp(cl->serverToClient, sv->serverToClient, sizeof(cl->serverToClient)) == 0);
-    ck_assert(CRYPTO_memcmp(cl->clientToServer, cl->serverToClient, sizeof(cl->clientToServer)) != 0);
-    ck_assert_uint_eq(UA_Client_renewSecureChannel(client), UA_STATUSCODE_BADNOTSUPPORTED);
-    UA_ReadRequest read;
-    UA_ReadRequest_init(&read);
-    ck_assert_uint_eq(UA_Client_sendAsyncReadRequest(client, &read, NULL, NULL, NULL),
-                      UA_STATUSCODE_BADNOTSUPPORTED);
+    assertMatchingKeys(&clientChannel->current.keys, &serverChannel->current.keys);
+
+    UA_UInt32 channelId = client->channel.securityToken.channelId;
+    UA_SecureChannel *scChannel = findServerChannel(channelId);
+    ck_assert_ptr_eq(scChannel->channelContext, serverChannel);
+    UA_UInt32 tokenId = client->channel.securityToken.tokenId;
+    getEndpoints();
+    ck_assert_uint_eq(scChannel->securityToken.tokenId, tokenId);
+    ck_assert_uint_eq(clientChannel->current.send.invocations, 1);
+    ck_assert_uint_eq(serverChannel->current.receive.invocations, 1);
+    ck_assert_uint_eq(clientChannel->current.receive.invocations, 1);
+    ck_assert_uint_eq(serverChannel->current.send.invocations, 1);
+
+    /* Seed one sender at the legacy sequence limit to exercise a signed OPN
+     * at rollover. Its peer has accepted the same last sequence number. */
+    client->channel.sendSequenceNumber = 4294966271u;
+    scChannel->receiveSequenceNumber = 4294966271u;
+    UA_UInt32 expectedServerSequence = scChannel->sendSequenceNumber + 1;
+    PqcOpenChannel *clientPolicyChannel = (PqcOpenChannel *)client->channel.channelContext;
+    clientPolicyChannel->current.send.invocations = (3u << 18) - 1;
+    GOOD(UA_Client_renewSecureChannel(client));
+    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 4 * UA_DATETIME_SEC;
+    while(client->channel.securityToken.tokenId == tokenId) {
+        ck_assert_msg(UA_DateTime_nowMonotonic() < deadline, "no authenticated renewed token");
+        UA_Server_run_iterate(server, false);
+        iterateOpenChannel(client);
+    }
+
+    UA_UInt32 renewedId = client->channel.securityToken.tokenId;
+    ck_assert_uint_eq(client->channel.securityToken.channelId, channelId);
+    ck_assert_uint_eq(client->channel.pqcSendEpoch, 1);
+    ck_assert_uint_eq(scChannel->pqcReceiveEpoch, 1);
+    ck_assert_uint_eq(scChannel->securityToken.tokenId, tokenId);
+    ck_assert_uint_eq(scChannel->altSecurityToken.tokenId, renewedId);
+    ck_assert_uint_eq(clientChannel->previous.id, tokenId);
+    ck_assert_uint_eq(serverChannel->previous.id, tokenId);
+    ck_assert_uint_eq(clientChannel->previous.send.invocations, (3u << 18) - 1);
+    ck_assert_uint_eq(serverChannel->previous.receive.invocations, 1);
+    ck_assert_uint_eq(clientChannel->current.send.invocations, 0);
+    ck_assert_uint_eq(serverChannel->current.receive.invocations, 0);
+    assertMatchingKeys(&clientChannel->current.keys, &serverChannel->current.keys);
+    ck_assert(CRYPTO_memcmp(clientChannel->previous.keys.clientToServer,
+                            clientChannel->current.keys.clientToServer, 44) != 0);
+    ck_assert(CRYPTO_memcmp(clientChannel->previous.keys.serverToClient,
+                            clientChannel->current.keys.serverToClient, 44) != 0);
+    UA_UInt32 renewalRequestId = assertPqcRenewWire(&renewedRequest, &receivedRequest, false,
+                                                   channelId, 1, &clientId.binding);
+    UA_UInt32 renewalResponseId = assertPqcRenewWire(&renewedResponse, &receivedResponse, true,
+                                                    channelId, expectedServerSequence, &serverId.binding);
+    ck_assert_uint_eq(renewalRequestId, renewalResponseId);
+    ck_assert_uint_ne(renewalRequestId, requestId);
+
+    getEndpoints();
+    ck_assert_uint_eq(scChannel->securityToken.tokenId, renewedId);
+    ck_assert_uint_eq(client->channel.pqcSendEpoch, 1);
+    ck_assert_uint_eq(scChannel->pqcReceiveEpoch, 1);
+    ck_assert_uint_eq(client->channel.sendSequenceNumber, 2);
+    ck_assert_uint_eq(scChannel->receiveSequenceNumber, 2);
+    ck_assert_uint_eq(clientChannel->current.send.invocations, 1);
+    ck_assert_uint_eq(serverChannel->current.receive.invocations, 1);
+    ck_assert_uint_eq(clientChannel->current.receive.invocations, 1);
+    ck_assert_uint_eq(serverChannel->current.send.invocations, 1);
+    ck_assert_uint_eq(clientChannel->previous.id, 0);
+    ck_assert_uint_eq(serverChannel->previous.id, 0);
+}
+END_TEST
+
+START_TEST(simultaneous_protected_channels_reassemble_responses) {
+    UA_TrustListDataType list = trust(&serverId.binding.certificate, 1);
+    GOOD(configureClient(&serverId.binding, &list));
+    GOOD(configureServer(&clientId.binding));
+    secondClient = newClient();
+    GOOD(UA_ClientConfig_setPqcIssueEndpoint(UA_Client_getConfig(secondClient), &url,
+                                            &clientId.binding, &clientId.signingPrivateKey,
+                                            &serverId.binding, &list));
+    UA_ServerConfig *sc = UA_Server_getConfig(server);
+    sc->tcpBufSize = 8192;
+    /* An application name larger than one negotiated chunk forces responses
+     * to be split and reassembled, regardless of endpoint count. */
+    UA_String *name = &sc->applicationDescription.applicationName.text;
+    UA_String_clear(name);
+    GOOD(UA_ByteString_allocBuffer(name, 9000));
+    memset(name->data, 'X', name->length);
+    GOOD(connectChannel());
+    GOOD(connectClientChannel(secondClient));
+    const UA_UInt32 firstId = client->channel.securityToken.channelId;
+    const UA_UInt32 secondId = secondClient->channel.securityToken.channelId;
+    ck_assert_uint_ne(firstId, secondId);
+    UA_SecureChannel *firstServer = findServerChannel(firstId);
+    UA_SecureChannel *secondServer = findServerChannel(secondId);
+    ck_assert_uint_eq(firstServer->config.sendBufferSize, 8192);
+    ck_assert_uint_eq(secondServer->config.sendBufferSize, 8192);
+
+    /* Place the split response across sequence rollover on the first channel
+     * only. The second channel must retain its own keys and epoch. */
+    firstServer->sendSequenceNumber = 4294966270u;
+    client->channel.receiveSequenceNumber = 4294966270u;
+    requestEndpoints(client, &discovery);
+    requestEndpoints(secondClient, &secondDiscovery);
+    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 4 * UA_DATETIME_SEC;
+    while(!discovery.done || !secondDiscovery.done) {
+        ck_assert_msg(UA_DateTime_nowMonotonic() < deadline, "no reassembled protected response");
+        UA_Server_run_iterate(server, false);
+        iterateOpenChannel(client);
+        iterateOpenChannel(secondClient);
+    }
+    GOOD(discovery.status);
+    GOOD(secondDiscovery.status);
+    ck_assert_uint_eq(discovery.matchingEndpoints, 1);
+    ck_assert_uint_eq(secondDiscovery.matchingEndpoints, 1);
+    ck_assert_uint_eq(firstServer->pqcSendEpoch, 1);
+    ck_assert_uint_eq(client->channel.pqcReceiveEpoch, 1);
+    ck_assert_uint_eq(secondServer->pqcSendEpoch, 0);
+    ck_assert_uint_eq(secondClient->channel.pqcReceiveEpoch, 0);
+
+    const PqcOpenChannel *first = (const PqcOpenChannel *)client->channel.channelContext;
+    const PqcOpenChannel *second = (const PqcOpenChannel *)secondClient->channel.channelContext;
+    const PqcOpenChannel *firstPeer = (const PqcOpenChannel *)firstServer->channelContext;
+    const PqcOpenChannel *secondPeer = (const PqcOpenChannel *)secondServer->channelContext;
+    assertMatchingKeys(&first->current.keys, &firstPeer->current.keys);
+    assertMatchingKeys(&second->current.keys, &secondPeer->current.keys);
+    ck_assert(CRYPTO_memcmp(first->current.keys.clientToServer, second->current.keys.clientToServer,
+                            sizeof(first->current.keys.clientToServer)) != 0);
+    ck_assert(CRYPTO_memcmp(first->current.keys.serverToClient, second->current.keys.serverToClient,
+                            sizeof(first->current.keys.serverToClient)) != 0);
+    ck_assert_uint_gt(first->current.receive.invocations, 1);
+    ck_assert_uint_gt(second->current.receive.invocations, 1);
+    ck_assert_uint_eq(first->current.receive.invocations, firstPeer->current.send.invocations);
+    ck_assert_uint_eq(second->current.receive.invocations, secondPeer->current.send.invocations);
+}
+END_TEST
+
+START_TEST(lost_renewal_closes_expired_channel_and_allows_fresh_issue) {
+    UA_TrustListDataType list = trust(&serverId.binding.certificate, 1);
+    GOOD(configureClient(&serverId.binding, &list));
+    GOOD(configureServer(&clientId.binding));
+    GOOD(connectChannel());
+    const UA_UInt32 oldChannelId = client->channel.securityToken.channelId;
+    const UA_UInt32 oldTokenId = client->channel.securityToken.tokenId;
+    const PqcOpenChannel *original = (const PqcOpenChannel *)client->channel.channelContext;
+    UA_PqcTrafficKeys oldKeys = original->current.keys;
+
+    /* Initiate Renew and pause the server loop so no OPN response can complete.
+     * Seed the monotonic expiration instead of waiting for the real lifetime. */
+    UA_EventLoop *el = UA_Client_getConfig(client)->eventLoop;
+    client->nextChannelRenewal = el->dateTime_nowMonotonic(el);
+    GOOD(UA_Client_renewSecureChannel(client));
+    ck_assert_uint_eq(client->channel.renewState, UA_SECURECHANNELRENEWSTATE_SENT);
+    ck_assert_ptr_nonnull(original->client.ephemeralKey);
+    client->channel.securityToken.createdAt = el->dateTime_nowMonotonic(el) -
+        client->channel.securityToken.revisedLifetime * UA_DATETIME_MSEC;
+    ck_assert_uint_eq(UA_Client_renewSecureChannel(client), UA_STATUSCODE_BADSECURECHANNELCLOSED);
+    UA_SecureChannelState state = UA_SECURECHANNELSTATE_OPEN;
+    UA_StatusCode status;
+    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 4 * UA_DATETIME_SEC;
+    do {
+        ck_assert_msg(UA_DateTime_nowMonotonic() < deadline, "expired channel did not close");
+        UA_Client_run_iterate(client, 5);
+        UA_Client_getState(client, &state, NULL, &status);
+    } while(state != UA_SECURECHANNELSTATE_CLOSED);
+    ck_assert_uint_eq(status, UA_STATUSCODE_BADSECURECHANNELCLOSED);
+    ck_assert_ptr_null(client->channel.channelContext);
+
+    secondClient = newClient();
+    GOOD(UA_ClientConfig_setPqcIssueEndpoint(UA_Client_getConfig(secondClient), &url,
+                                            &clientId.binding, &clientId.signingPrivateKey,
+                                            &serverId.binding, &list));
+    GOOD(connectClientChannel(secondClient));
+    ck_assert_uint_ne(secondClient->channel.securityToken.channelId, oldChannelId);
+    ck_assert_uint_ne(secondClient->channel.securityToken.tokenId, oldTokenId);
+    ck_assert_uint_eq(secondClient->channel.sendSequenceNumber, 1);
+    ck_assert_uint_eq(secondClient->channel.receiveSequenceNumber, 1);
+    ck_assert_uint_eq(secondClient->channel.pqcSendEpoch, 0);
+    ck_assert_uint_eq(secondClient->channel.pqcReceiveEpoch, 0);
+    const PqcOpenChannel *fresh = (const PqcOpenChannel *)secondClient->channel.channelContext;
+    ck_assert(CRYPTO_memcmp(oldKeys.clientToServer, fresh->current.keys.clientToServer,
+                            sizeof(oldKeys.clientToServer)) != 0);
+    ck_assert(CRYPTO_memcmp(oldKeys.serverToClient, fresh->current.keys.serverToClient,
+                            sizeof(oldKeys.serverToClient)) != 0);
+    OPENSSL_cleanse(&oldKeys, sizeof(oldKeys));
 }
 END_TEST
 
@@ -318,6 +588,8 @@ int main(void) {
     TCase *tc = tcase_create("native opc.tcp");
     tcase_add_checked_fixture(tc, setup, teardown);
     tcase_add_test(tc, open_mutually_authenticated_channel);
+    tcase_add_test(tc, simultaneous_protected_channels_reassemble_responses);
+    tcase_add_test(tc, lost_renewal_closes_expired_channel_and_allows_fresh_issue);
     tcase_add_loop_test(tc, reject_incorrect_peer_signing_key, 0, 2);
     tcase_add_test(tc, reject_different_peer_certificate);
     tcase_add_test(tc, reject_server_without_policy);

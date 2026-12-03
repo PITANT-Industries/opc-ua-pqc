@@ -37,22 +37,31 @@ UA_SecureChannel_generateLocalNonce(UA_SecureChannel *channel) {
         UA_CHECK_STATUS(res, return res);
     }
 
-#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
-    if(UA_SecurityPolicy_isPqcIssue(sp)) {
-        if(channel->state == UA_SECURECHANNELSTATE_ACK_SENT)
-            return sp->encapsulateNonce(sp, channel->channelContext, &channel->remoteNonce,
-                                        &channel->localNonce);
-        if(channel->state != UA_SECURECHANNELSTATE_ACK_RECEIVED)
-            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    if(UA_SecurityPolicy_isPqcIssue(sp))
         return sp->generateNonce(sp, channel->channelContext, &channel->localNonce);
-    }
-#endif
     /* Generate the nonce */
     channel->localNonce.data[0] = 'e';
     channel->localNonce.data[1] = 'p';
     channel->localNonce.data[2] = 'h';
     return sp->generateNonce(sp, channel->channelContext, &channel->localNonce);
 }
+
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+UA_StatusCode
+UA_SecureChannel_generatePqcServerNonce(UA_SecureChannel *channel) {
+    const UA_SecurityPolicy *sp = channel->securityPolicy;
+    if(!UA_SecurityPolicy_isPqcIssue(sp) || channel->remoteNonce.length != sp->nonceLength)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+
+    if(channel->localNonce.length != sp->nonceLength) {
+        UA_ByteString_clear(&channel->localNonce);
+        UA_StatusCode res = UA_ByteString_allocBuffer(&channel->localNonce, sp->nonceLength);
+        UA_CHECK_STATUS(res, return res);
+    }
+    return sp->encapsulateNonce(sp, channel->channelContext, &channel->remoteNonce,
+                                &channel->localNonce);
+}
+#endif
 
 /* OPC UA Part 6 v1.05.07 §6.8.1 step 2 "Extract" — IKM chaining (enhanced
  * policies only). The IKM is XORed with the new shared secret on each renewal;
@@ -479,6 +488,8 @@ prependHeadersAsym(UA_SecureChannel *const channel, UA_Byte *header_pos,
     UA_SequenceHeader seqHeader;
     seqHeader.requestId = requestId;
     seqHeader.sequenceNumber = UA_SecureChannel_nextSequenceNumber(channel);
+    if(UA_SecurityPolicy_isPqcIssue(sp) && seqHeader.sequenceNumber == 0)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
     res = UA_encodeBinaryInternal(&seqHeader, &UA_TRANSPORT[UA_TRANSPORT_SEQUENCEHEADER],
                                   &header_pos, &buf_end, NULL, NULL, NULL);
     return res;
@@ -694,6 +705,13 @@ signAndEncryptSym(UA_MessageContext *messageContext,
     const UA_SecurityPolicy *sp = channel->securityPolicy;
     void *cc = channel->channelContext;
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp))
+        return sp->pqcProtectChunk(sp, cc, channel->securityToken.tokenId,
+                                   channel->sendSequenceNumber, channel->pqcSendEpoch,
+                                   &messageContext->messageBuffer);
+#endif
+
     /* For AEAD policies (ChaCha20-Poly1305), set the message security
      * parameters for nonce masking. Then let the encrypt callback handle
      * both authentication and encryption. */
@@ -784,7 +802,7 @@ setBufPos(UA_MessageContext *mc) {
 
     /* For AEAD (ChaCha20-Poly1305): no padding, no block alignment.
      * Only reserve space for the authentication tag (signature size). */
-    if(UA_SecurityPolicy_isAead(sp)) {
+    if(UA_SecurityPolicy_isAead(sp) || UA_SecurityPolicy_isPqcIssue(sp)) {
         size_t sigsize =
             sp->symSignatureAlgorithm.getLocalSignatureSize(sp, cc);
         mc->buf_end -= sigsize;
@@ -1131,8 +1149,83 @@ checkSymHeader(UA_SecureChannel *channel, const UA_UInt32 tokenId,
     return UA_STATUSCODE_GOOD;
 }
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+static UA_Boolean
+pqcTokenExpired(const UA_ChannelSecurityToken *token, UA_DateTime now) {
+    return !token->tokenId ||
+        now >= token->createdAt + token->revisedLifetime * UA_DATETIME_MSEC;
+}
+
+static void
+pqcRetireToken(UA_SecureChannel *channel, UA_ChannelSecurityToken *token) {
+    const UA_SecurityPolicy *sp = channel->securityPolicy;
+    if(token->tokenId)
+        sp->pqcForgetToken(sp, channel->channelContext, token->tokenId);
+    UA_ChannelSecurityToken_init(token);
+}
+
+static void
+pqcPromoteServerToken(UA_SecureChannel *channel) {
+    pqcRetireToken(channel, &channel->securityToken);
+    channel->securityToken = channel->altSecurityToken;
+    UA_ChannelSecurityToken_init(&channel->altSecurityToken);
+    channel->renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
+}
+
+UA_StatusCode
+UA_SecureChannel_pqcReceiveToken(UA_SecureChannel *channel, UA_UInt32 tokenId,
+                                UA_DateTime nowMonotonic) {
+    if(UA_SecureChannel_checkTimeout(channel, nowMonotonic))
+        return UA_STATUSCODE_BADSECURECHANNELCLOSED;
+    if(tokenId && (tokenId == channel->securityToken.tokenId ||
+                   tokenId == channel->altSecurityToken.tokenId))
+        return UA_STATUSCODE_GOOD;
+    return UA_STATUSCODE_BADSECURECHANNELTOKENUNKNOWN;
+}
+
+void
+UA_SecureChannel_pqcConfirmToken(UA_SecureChannel *channel, UA_UInt32 tokenId) {
+    if(channel->renewState == UA_SECURECHANNELRENEWSTATE_NEWTOKEN_SERVER &&
+       tokenId == channel->altSecurityToken.tokenId) {
+        pqcPromoteServerToken(channel);
+    } else if(channel->renewState == UA_SECURECHANNELRENEWSTATE_NEWTOKEN_CLIENT &&
+              tokenId == channel->securityToken.tokenId) {
+        pqcRetireToken(channel, &channel->altSecurityToken);
+        channel->renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
+    }
+}
+
+static UA_Boolean
+pqcCheckTimeout(UA_SecureChannel *channel, UA_DateTime nowMonotonic) {
+    if(channel->renewState == UA_SECURECHANNELRENEWSTATE_NEWTOKEN_SERVER &&
+       !pqcTokenExpired(&channel->altSecurityToken, nowMonotonic)) {
+        if(pqcTokenExpired(&channel->securityToken, nowMonotonic))
+            pqcPromoteServerToken(channel);
+        return false;
+    }
+    if(channel->renewState != UA_SECURECHANNELRENEWSTATE_NEWTOKEN_SERVER &&
+       !pqcTokenExpired(&channel->securityToken, nowMonotonic)) {
+        if(channel->renewState == UA_SECURECHANNELRENEWSTATE_NEWTOKEN_CLIENT &&
+           pqcTokenExpired(&channel->altSecurityToken, nowMonotonic)) {
+            pqcRetireToken(channel, &channel->altSecurityToken);
+            channel->renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
+        }
+        return false;
+    }
+    UA_UInt32 channelId = channel->securityToken.channelId;
+    pqcRetireToken(channel, &channel->altSecurityToken);
+    pqcRetireToken(channel, &channel->securityToken);
+    channel->securityToken.channelId = channelId;
+    return true;
+}
+#endif
+
 UA_Boolean
 UA_SecureChannel_checkTimeout(UA_SecureChannel *channel, UA_DateTime nowMonotonic) {
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy))
+        return pqcCheckTimeout(channel, nowMonotonic);
+#endif
     /* Compute the timeout date of the SecurityToken */
     UA_DateTime timeout = channel->securityToken.createdAt +
         (UA_DateTime)(channel->securityToken.revisedLifetime * UA_DATETIME_MSEC);

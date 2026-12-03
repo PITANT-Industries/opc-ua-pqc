@@ -20,7 +20,7 @@
 _UA_BEGIN_DECLS
 
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
-/* Before server startup, add the experimental Issue-only endpoint for one
+/* Before server startup, add the experimental SecureChannel endpoint for one
  * provisioned peer. Set the server's application URI first. Other policies
  * and endpoints remain independently configurable. */
 UA_StatusCode UA_EXPORT

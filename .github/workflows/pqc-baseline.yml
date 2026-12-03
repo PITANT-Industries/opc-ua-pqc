@@ -39,7 +39,7 @@ jobs:
           python3 tests/pqc-vectors/opening/check_opening.py --openssl openssl
           python3 tests/pqc-vectors/traffic/check_msg.py
 
-      - name: Check native KEM exchange, service encoding and classical encrypted OPC UA
+      - name: Check native PQ opening, protected traffic, renewal and classical OPC UA
         run: |
           cmake -S . -B build/ua-classical -DCMAKE_BUILD_TYPE=Debug \
             -DUA_ENABLE_ENCRYPTION=OPENSSL -DUA_BUILD_UNIT_TESTS=ON \

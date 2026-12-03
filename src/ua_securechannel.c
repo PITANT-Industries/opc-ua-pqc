@@ -20,6 +20,10 @@
 #include "ua_securechannel.h"
 #include "ua_types_encoding_binary.h"
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+#define UA_PQC_MAX_PROTECTED_CHUNK 65536u
+#endif
+
 #define UA_BITMASK_MESSAGETYPE 0x00ffffffu
 #define UA_BITMASK_CHUNKTYPE 0xff000000u
 
@@ -40,6 +44,14 @@ UA_SecureChannel_setSecurityPolicy(UA_SecureChannel *channel, UA_SecurityPolicy 
     UA_CHECK_ERROR(!channel->securityPolicy, return UA_STATUSCODE_BADINTERNALERROR,
                    sp->logger, UA_LOGCATEGORY_SECURITYPOLICY,
                    "Security policy already configured");
+
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp) &&
+       (!sp->encapsulateNonce || !sp->decapsulateNonce || !sp->pqcInstallToken ||
+        !sp->pqcForgetToken || !sp->pqcTokenNeedsRenewal || !sp->pqcProtectChunk ||
+        !sp->pqcUnprotectChunk))
+        return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+#endif
 
     /* Create the context */
     UA_StatusCode res = sp->newChannelContext(sp, remoteCertificate,
@@ -264,6 +276,10 @@ UA_SecureChannel_clear(UA_SecureChannel *channel) {
     memset(&channel->config, 0, sizeof(UA_ConnectionConfig));
     channel->receiveSequenceNumber = 0;
     channel->sendSequenceNumber = 0;
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    channel->pqcReceiveEpoch = 0;
+    channel->pqcSendEpoch = 0;
+#endif
 
     /* Set the state to closed */
     channel->state = UA_SECURECHANNELSTATE_CLOSED;
@@ -404,6 +420,13 @@ adjustCheckMessageLimitsSym(UA_MessageContext *mc, size_t bodyLength) {
        channel->config.localMaxChunkCount != 0)
         return UA_STATUSCODE_BADRESPONSETOOLARGE;
 
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy) &&
+       ((channel->config.remoteMaxMessageSize &&
+         mc->messageSizeSoFar > channel->config.remoteMaxMessageSize) ||
+        (channel->config.remoteMaxChunkCount &&
+         mc->chunksSoFar > channel->config.remoteMaxChunkCount)))
+        return UA_STATUSCODE_BADRESPONSETOOLARGE;
+
     return UA_STATUSCODE_GOOD;
 }
 
@@ -423,6 +446,8 @@ encodeHeadersSym(UA_MessageContext *mc, size_t totalLength) {
     UA_SequenceHeader seqHeader;
     seqHeader.requestId = mc->requestId;
     seqHeader.sequenceNumber = UA_SecureChannel_nextSequenceNumber(channel);
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy) && seqHeader.sequenceNumber == 0)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
 
     UA_StatusCode res = UA_STATUSCODE_GOOD;
     res |= UA_encodeBinaryInternal(&header, &UA_TRANSPORT[UA_TRANSPORT_TCPMESSAGEHEADER],
@@ -456,6 +481,16 @@ sendSymmetricChunk(UA_MessageContext *mc) {
     UA_StatusCode res = adjustCheckMessageLimitsSym(mc, bodyLength);
     UA_CHECK_STATUS(res, goto error);
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp)) {
+        UA_EventLoop *el = cm->eventSource.eventLoop;
+        if(UA_SecureChannel_checkTimeout(channel, el->dateTime_nowMonotonic(el))) {
+            res = UA_STATUSCODE_BADSECURECHANNELCLOSED;
+            goto error;
+        }
+    }
+#endif
+
     UA_LOG_TRACE_CHANNEL(sp->logger, channel,
                          "Send from a symmetric message buffer of length %lu "
                          "a message of header+payload length of %lu",
@@ -465,7 +500,7 @@ sendSymmetricChunk(UA_MessageContext *mc) {
 
     /* Add padding if the message is encrypted (not for AEAD policies) */
     if(channel->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT &&
-       !UA_SecurityPolicy_isAead(sp))
+       !UA_SecurityPolicy_isAead(sp) && !UA_SecurityPolicy_isPqcIssue(sp))
         padChunk(channel, &sp->symSignatureAlgorithm, &sp->symEncryptionAlgorithm,
                  &mc->messageBuffer.data[UA_SECURECHANNEL_SYMMETRIC_HEADER_UNENCRYPTEDLENGTH],
                  &mc->buf_pos);
@@ -503,14 +538,35 @@ sendSymmetricChunk(UA_MessageContext *mc) {
      * SecureChannel. Set the SecureChannel to closing already. */
     res = cm->sendWithConnection(cm, channel->connectionId,
                                  &UA_KEYVALUEMAP_NULL, &mc->messageBuffer);
-    if(res != UA_STATUSCODE_GOOD && UA_SecureChannel_isConnected(channel))
-        channel->state = UA_SECURECHANNELSTATE_CLOSING;
+    if(res != UA_STATUSCODE_GOOD && UA_SecureChannel_isConnected(channel)) {
+        if(UA_SecurityPolicy_isPqcIssue(sp))
+            UA_SecureChannel_shutdown(channel, UA_SHUTDOWNREASON_ABORT);
+        else
+            channel->state = UA_SECURECHANNELSTATE_CLOSING;
+    }
     return res;
 
  error:
     /* Free the unused message buffer */
     cm->freeNetworkBuffer(cm, channel->connectionId, &mc->messageBuffer);
+    if(UA_SecurityPolicy_isPqcIssue(sp)) {
+        mc->messageBuffer = UA_BYTESTRING_NULL;
+        /* A sequence was potentially consumed. No later chunk may skip it. */
+        UA_SecureChannel_shutdown(channel, UA_SHUTDOWNREASON_SECURITYREJECT);
+    }
     return res;
+}
+
+static UA_StatusCode
+allocateSymmetricBuffer(UA_MessageContext *mc) {
+    UA_SecureChannel *channel = mc->channel;
+    size_t size = channel->config.sendBufferSize;
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy) && size > UA_PQC_MAX_PROTECTED_CHUNK)
+        size = UA_PQC_MAX_PROTECTED_CHUNK;
+#endif
+    UA_ConnectionManager *cm = channel->connectionManager;
+    return cm->allocNetworkBuffer(cm, channel->connectionId, &mc->messageBuffer, size);
 }
 
 /* Callback from the encoding layer. Send the chunk and replace the buffer. */
@@ -522,19 +578,24 @@ sendSymmetricEncodingCallback(void *data, UA_Byte **buf_pos,
     mc->buf_pos = *buf_pos;
     mc->buf_end = *buf_end;
 
+    if(UA_SecurityPolicy_isPqcIssue(mc->channel->securityPolicy) &&
+       mc->messageType == UA_MESSAGETYPE_CLO)
+        return UA_STATUSCODE_BADENCODINGLIMITSEXCEEDED;
+
     /* Send out */
     UA_StatusCode res = sendSymmetricChunk(mc);
     UA_CHECK_STATUS(res, return res);
 
     /* Set a new buffer for the next chunk */
-    UA_ConnectionManager *cm = mc->channel->connectionManager;
     if(!UA_SecureChannel_isConnected(mc->channel))
         return UA_STATUSCODE_BADCONNECTIONCLOSED;
 
-    res = cm->allocNetworkBuffer(cm, mc->channel->connectionId,
-                                 &mc->messageBuffer,
-                                 mc->channel->config.sendBufferSize);
-    UA_CHECK_STATUS(res, return res);
+    res = allocateSymmetricBuffer(mc);
+    if(res != UA_STATUSCODE_GOOD) {
+        if(UA_SecurityPolicy_isPqcIssue(mc->channel->securityPolicy))
+            UA_SecureChannel_shutdown(mc->channel, UA_SHUTDOWNREASON_ABORT);
+        return res;
+    }
 
     /* Hide bytes for header, padding and signature */
     setBufPos(mc);
@@ -548,11 +609,6 @@ UA_MessageContext_begin(UA_MessageContext *mc, UA_SecureChannel *channel,
                         UA_UInt32 requestId, UA_MessageType messageType) {
     UA_CHECK(messageType == UA_MESSAGETYPE_MSG || messageType == UA_MESSAGETYPE_CLO,
              return UA_STATUSCODE_BADINTERNALERROR);
-    /* Issue-only builds have no protected application record path. */
-    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy))
-        return UA_STATUSCODE_BADNOTSUPPORTED;
-
-    UA_ConnectionManager *cm = channel->connectionManager;
     if(!UA_SecureChannel_isConnected(channel))
         return UA_STATUSCODE_BADCONNECTIONCLOSED;
 
@@ -566,10 +622,7 @@ UA_MessageContext_begin(UA_MessageContext *mc, UA_SecureChannel *channel,
     mc->messageType = messageType;
 
     /* Allocate the message buffer */
-    UA_StatusCode res =
-        cm->allocNetworkBuffer(cm, channel->connectionId,
-                               &mc->messageBuffer,
-                               channel->config.sendBufferSize);
+    UA_StatusCode res = allocateSymmetricBuffer(mc);
     UA_CHECK_STATUS(res, return res);
 
     /* Hide bytes for header, padding and signature */
@@ -603,6 +656,8 @@ UA_MessageContext_abort(UA_MessageContext *mc) {
     if(!UA_SecureChannel_isConnected(mc->channel))
         return;
     cm->freeNetworkBuffer(cm, mc->channel->connectionId, &mc->messageBuffer);
+    if(mc->chunksSoFar > 0 && UA_SecurityPolicy_isPqcIssue(mc->channel->securityPolicy))
+        UA_SecureChannel_shutdown(mc->channel, UA_SHUTDOWNREASON_ABORT);
 }
 
 /* Send a MSG or CLO message using symmetric encryption */
@@ -657,8 +712,31 @@ UA_SecureChannel_sendCLO(UA_SecureChannel *channel, UA_UInt32 requestId,
  * Section 6.7.2.4 of the standard. */
 #define UA_SEQUENCENUMBER_ROLLOVER 4294966271
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+static UA_Boolean
+nextPqcSequence(UA_UInt32 previous, UA_UInt32 *epoch, UA_UInt32 *sequence) {
+    if(previous < UA_SEQUENCENUMBER_ROLLOVER) {
+        *sequence = previous + 1;
+        return true;
+    }
+    if(previous != UA_SEQUENCENUMBER_ROLLOVER || *epoch == UA_UINT32_MAX)
+        return false;
+    ++*epoch;
+    *sequence = 1;
+    return true;
+}
+#endif
+
 UA_UInt32
 UA_SecureChannel_nextSequenceNumber(UA_SecureChannel *channel) {
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy)) {
+        if(!nextPqcSequence(channel->sendSequenceNumber, &channel->pqcSendEpoch,
+                            &channel->sendSequenceNumber))
+            return 0;
+        return channel->sendSequenceNumber;
+    }
+#endif
     /* channel->sendSequenceNumber mirrors the reference-stack counter: a
      * pre-increment value initialized to 0. The legacy scheme emits the
      * counter (first = 1); the non-legacy scheme emits counter-1 (first = 0). */
@@ -725,7 +803,9 @@ unpackPayloadOPN(UA_SecureChannel *channel, UA_Chunk *chunk) {
     UA_CHECK_STATUS(res, goto error);
     if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy) &&
        !((channel->state == UA_SECURECHANNELSTATE_ACK_SENT && secureChannelId == 0) ||
-         (channel->state == UA_SECURECHANNELSTATE_OPN_SENT && secureChannelId != 0))) {
+         (channel->state == UA_SECURECHANNELSTATE_OPN_SENT && secureChannelId != 0) ||
+         (channel->state == UA_SECURECHANNELSTATE_OPEN && secureChannelId != 0 &&
+          secureChannelId == channel->securityToken.channelId))) {
         res = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
         goto error;
     }
@@ -767,11 +847,19 @@ unpackPayloadOPN(UA_SecureChannel *channel, UA_Chunk *chunk) {
     res = UA_decodeBinaryInternal(&chunk->bytes, &offset, &sequenceHeader,
                                   &UA_TRANSPORT[UA_TRANSPORT_SEQUENCEHEADER], NULL);
     UA_CHECK_STATUS(res, return res);
-    if(UA_SecurityPolicy_isPqcIssue(sp) && sequenceHeader.sequenceNumber != 1)
-        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-
     /* Only the initial OPN establishes the receive sequence. Renewals remain
      * part of the existing channel's monotonically increasing sequence. */
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp)) {
+        UA_UInt32 epoch = channel->pqcReceiveEpoch;
+        UA_UInt32 expected;
+        if(!nextPqcSequence(channel->receiveSequenceNumber, &epoch, &expected) ||
+           sequenceHeader.sequenceNumber != expected)
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        channel->receiveSequenceNumber = expected;
+        channel->pqcReceiveEpoch = epoch;
+    } else
+#endif
 #ifndef FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION
     if(channel->state == UA_SECURECHANNELSTATE_OPEN) {
         res = processSequenceNumberSym(channel, sequenceHeader.sequenceNumber);
@@ -793,12 +881,43 @@ error:
     return res;
 }
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+static UA_StatusCode
+unpackPqcPayload(UA_SecureChannel *channel, UA_Chunk *chunk,
+                 size_t offset, UA_UInt32 tokenId, UA_DateTime nowMonotonic) {
+    UA_StatusCode res = UA_SecureChannel_pqcReceiveToken(channel, tokenId, nowMonotonic);
+    UA_CHECK_STATUS(res, return res);
+
+    UA_UInt32 epoch = channel->pqcReceiveEpoch;
+    UA_UInt32 expected;
+    if(!nextPqcSequence(channel->receiveSequenceNumber, &epoch, &expected))
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    const UA_SecurityPolicy *sp = channel->securityPolicy;
+    res = sp->pqcUnprotectChunk(sp, channel->channelContext, tokenId, expected,
+                               epoch, &chunk->bytes);
+    UA_CHECK_STATUS(res, return res);
+
+    UA_SequenceHeader sequenceHeader;
+    res = UA_decodeBinaryInternal(&chunk->bytes, &offset, &sequenceHeader,
+                                  &UA_TRANSPORT[UA_TRANSPORT_SEQUENCEHEADER], NULL);
+    UA_CHECK_STATUS(res, return res);
+    if(sequenceHeader.sequenceNumber != expected || offset >= chunk->bytes.length)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+
+    channel->receiveSequenceNumber = expected;
+    channel->pqcReceiveEpoch = epoch;
+    UA_SecureChannel_pqcConfirmToken(channel, tokenId);
+    chunk->requestId = sequenceHeader.requestId;
+    chunk->bytes.data += offset;
+    chunk->bytes.length -= offset;
+    return UA_STATUSCODE_GOOD;
+}
+#endif
+
 static UA_StatusCode
 unpackPayloadMSG(UA_SecureChannel *channel, UA_Chunk *chunk,
                  UA_DateTime nowMonotonic) {
     UA_CHECK_MEM(channel->securityPolicy, return UA_STATUSCODE_BADINTERNALERROR);
-    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy))
-        return UA_STATUSCODE_BADNOTSUPPORTED;
 
     UA_assert(chunk->bytes.length >= UA_SECURECHANNEL_MESSAGE_MIN_LENGTH);
     size_t offset = UA_SECURECHANNEL_MESSAGEHEADER_LENGTH; /* Skip the message header */
@@ -809,6 +928,14 @@ unpackPayloadMSG(UA_SecureChannel *channel, UA_Chunk *chunk,
     res |= UA_UInt32_decodeBinary(&chunk->bytes, &offset, &tokenId);
     UA_assert(offset == UA_SECURECHANNEL_MESSAGE_MIN_LENGTH);
     UA_assert(res == UA_STATUSCODE_GOOD);
+
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy)) {
+        if(secureChannelId != channel->securityToken.channelId)
+            return UA_STATUSCODE_BADSECURECHANNELIDINVALID;
+        return unpackPqcPayload(channel, chunk, offset, tokenId, nowMonotonic);
+    }
+#endif
 
 #if !defined(FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION)
     /* Check the ChannelId. Non-opened channels have the id zero. */
@@ -871,6 +998,16 @@ extractCompleteChunk(UA_SecureChannel *channel, UA_Chunk *chunk,
         return UA_STATUSCODE_BADTCPMESSAGETYPEINVALID;
     if(hdr.messageSize > channel->config.recvBufferSize)
         return UA_STATUSCODE_BADTCPMESSAGETOOLARGE;
+
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy) &&
+       (msgType == UA_MESSAGETYPE_MSG || msgType == UA_MESSAGETYPE_CLO)) {
+        if(hdr.messageSize > UA_PQC_MAX_PROTECTED_CHUNK)
+            return UA_STATUSCODE_BADTCPMESSAGETOOLARGE;
+        if(msgType == UA_MESSAGETYPE_CLO && chunkType != UA_CHUNKTYPE_FINAL)
+            return UA_STATUSCODE_BADTCPMESSAGETYPEINVALID;
+    }
+#endif
 
     /* Incomplete chunk. Continue processing later. */
     if(hdr.messageSize > remaining)

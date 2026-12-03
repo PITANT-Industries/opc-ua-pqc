@@ -7,5 +7,9 @@
 UA_UInt32 assertPqcIssueWire(const UA_ByteString *wire, UA_Boolean response,
                              const UA_PqcApplicationBinding *sender,
                              const UA_PqcApplicationBinding *recipient);
+UA_UInt32 assertPqcRenewWire(const UA_ByteString *wire, const UA_ByteString *issueWire,
+                            UA_Boolean response, UA_UInt32 expectedChannelId,
+                            UA_UInt32 expectedSequence,
+                            const UA_PqcApplicationBinding *sender);
 
 #endif

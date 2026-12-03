@@ -204,6 +204,10 @@ struct UA_SecureChannel {
 
     UA_UInt32 receiveSequenceNumber;
     UA_UInt32 sendSequenceNumber;
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    UA_UInt32 pqcReceiveEpoch;
+    UA_UInt32 pqcSendEpoch;
+#endif
 
     /* Sessions that are bound to the SecureChannel (singly-linked list, only
      * used in the server) */
@@ -268,6 +272,18 @@ UA_SecureChannel_deleteBuffered(UA_SecureChannel *channel);
  * a nonce with the specified length. */
 UA_StatusCode
 UA_SecureChannel_generateLocalNonce(UA_SecureChannel *channel);
+
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+UA_StatusCode
+UA_SecureChannel_generatePqcServerNonce(UA_SecureChannel *channel);
+
+UA_StatusCode
+UA_SecureChannel_pqcReceiveToken(UA_SecureChannel *channel, UA_UInt32 tokenId,
+                                UA_DateTime nowMonotonic);
+
+void
+UA_SecureChannel_pqcConfirmToken(UA_SecureChannel *channel, UA_UInt32 tokenId);
+#endif
 
 UA_StatusCode
 UA_SecureChannel_generateLocalKeys(UA_SecureChannel *channel);

@@ -20,8 +20,8 @@ UA_StatusCode UA_EXPORT
 UA_ClientConfig_setDefault(UA_ClientConfig *config);
 
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
-/* Configure a disconnected client for an Issue-only connection to exactly this
- * provisioned endpoint. Set the client's application URI first. Use
+/* Configure a disconnected client for a SecureChannel without a Session at
+ * exactly this provisioned endpoint. Set the client's application URI first. Use
  * UA_Client_connectSecureChannel. All credential inputs are copied. */
 UA_StatusCode UA_EXPORT
 UA_ClientConfig_setPqcIssueEndpoint(UA_ClientConfig *config, const UA_String *endpointUrl,

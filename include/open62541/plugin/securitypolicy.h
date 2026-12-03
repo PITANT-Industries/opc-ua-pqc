@@ -335,7 +335,7 @@ struct UA_SecurityPolicy {
                                    void *channelContext, UA_ByteString *out);
 
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
-    /* Experimental native Issue. The client uses generateNonce to generate
+    /* Experimental SecureChannel key exchange. The client uses generateNonce to generate
      * its ephemeral public key. The server encapsulates to the authenticated
      * client key and writes its result into a nonceLength-sized output. The
      * client consumes the signed response nonce once. Secret state is local
@@ -345,6 +345,27 @@ struct UA_SecurityPolicy {
                                       UA_ByteString *serverNonce);
     UA_StatusCode (*decapsulateNonce)(const UA_SecurityPolicy *policy,
                                       void *channelContext, const UA_ByteString *serverNonce);
+
+    /* Commit freshly derived keys to the authenticated token. Retain the
+     * previous token until the core retires it after rollover or expiry. */
+    UA_StatusCode (*pqcInstallToken)(const UA_SecurityPolicy *policy,
+                                     void *channelContext, UA_UInt32 tokenId);
+    void (*pqcForgetToken)(const UA_SecurityPolicy *policy,
+                           void *channelContext, UA_UInt32 tokenId);
+    UA_Boolean (*pqcTokenNeedsRenewal)(const UA_SecurityPolicy *policy,
+                                      void *channelContext, UA_UInt32 tokenId);
+
+    /* A protected chunk includes its clear header and the space for its tag.
+     * Unprotect checks the expected sequence before exposing any plaintext
+     * and strips the tag from the returned chunk. */
+    UA_StatusCode (*pqcProtectChunk)(const UA_SecurityPolicy *policy,
+                                     void *channelContext, UA_UInt32 tokenId,
+                                     UA_UInt32 sequence, UA_UInt32 epoch,
+                                     UA_ByteString *chunk);
+    UA_StatusCode (*pqcUnprotectChunk)(const UA_SecurityPolicy *policy,
+                                       void *channelContext, UA_UInt32 tokenId,
+                                       UA_UInt32 sequence, UA_UInt32 epoch,
+                                       UA_ByteString *chunk);
 #endif
 
     /* The length of the nonce used in the SecureChannel */

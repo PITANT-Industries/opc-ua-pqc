@@ -11,6 +11,17 @@ typedef struct {
     UA_Byte clientToServer[44], serverToClient[44];
 } UA_PqcTrafficKeys;
 
+typedef struct {
+    UA_UInt32 invocations;
+    UA_UInt64 blocks;
+} PqcTrafficUsage;
+
+typedef struct {
+    UA_UInt32 id; /* Zero means that the slot has no installed keys. */
+    UA_PqcTrafficKeys keys;
+    PqcTrafficUsage send, receive;
+} PqcTrafficToken;
+
 typedef enum {
     PQC_OPEN_INITIAL, PQC_OPEN_CLIENT_PENDING, PQC_OPEN_CLIENT_SENT,
     PQC_OPEN_REQUEST_VERIFIED, PQC_OPEN_RESPONSE_VERIFIED, PQC_OPEN_KEYS_READY,
@@ -21,7 +32,9 @@ typedef struct {
     PqcOpenState state;
     UA_PqcKemClient client;
     UA_ByteString clientNonce;
-    UA_PqcTrafficKeys traffic;
+    UA_Boolean keysPending;
+    UA_PqcTrafficKeys traffic; /* Staged by the last OpenSecureChannel exchange. */
+    PqcTrafficToken current, previous;
 } PqcOpenChannel;
 
 UA_StatusCode

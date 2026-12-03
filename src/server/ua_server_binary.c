@@ -356,20 +356,32 @@ processOPN(UA_Server *server, UA_SecureChannel *channel,
     retval = UA_SecureChannel_sendOPN(channel, requestId, &openScResponse,
                                       &UA_TYPES[UA_TYPES_OPENSECURECHANNELRESPONSE]);
     UA_OpenSecureChannelResponse_clear(&openScResponse);
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    const UA_SecurityPolicy *sp = channel->securityPolicy;
+    if(retval == UA_STATUSCODE_GOOD && UA_SecurityPolicy_isPqcIssue(sp)) {
+        retval = sp->pqcInstallToken(sp, channel->channelContext, channel->altSecurityToken.tokenId);
+        if(retval != UA_STATUSCODE_GOOD) {
+            UA_SecureChannel_shutdown(channel, UA_SHUTDOWNREASON_SECURITYREJECT);
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        }
+        if(channel->state == UA_SECURECHANNELSTATE_OPEN) {
+            /* The current token is retained until a new-token chunk is
+             * authenticated or the current token expires. */
+            channel->renewState = UA_SECURECHANNELRENEWSTATE_NEWTOKEN_SERVER;
+        } else {
+            channel->securityToken = channel->altSecurityToken;
+            UA_ChannelSecurityToken_init(&channel->altSecurityToken);
+            channel->renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
+            channel->state = UA_SECURECHANNELSTATE_OPEN;
+            notifySecureChannel(server, channel, UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL_OPENED);
+        }
+    }
+#endif
     if(retval != UA_STATUSCODE_GOOD) {
         UA_LOG_WARNING_CHANNEL(server->config.logging, channel,
                                "Could not send the OPN answer with error code %s",
                                UA_StatusCode_name(retval));
         UA_SecureChannel_shutdown(channel, UA_SHUTDOWNREASON_REJECT);
-    } else if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy)) {
-        /* No protected MSG is available for peer key confirmation at this
-         * stage. Track the Issue token's lifetime until transport closure. */
-        channel->securityToken = channel->altSecurityToken;
-        UA_ChannelSecurityToken_init(&channel->altSecurityToken);
-        channel->renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
-        channel->state = UA_SECURECHANNELSTATE_OPEN;
-        notifySecureChannel(server, channel,
-                            UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL_OPENED);
     }
 
     return retval;

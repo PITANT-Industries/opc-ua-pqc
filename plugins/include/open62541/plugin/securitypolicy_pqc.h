@@ -24,7 +24,7 @@ typedef struct {
     UA_Boolean revoked;
 } UA_PqcApplicationBinding;
 
-/* Initialize an empty policy for Issue only. The local signing key is an
+/* Initialize an empty policy for a SecureChannel. The local signing key is an
  * unencrypted ML-DSA-65 private key in DER or PEM format. peerTrustList is
  * a complete, explicitly provisioned trust store. CA-issued leaves require
  * current verifiable CRLs; a directly trusted self-signed leaf can be

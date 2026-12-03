@@ -27,12 +27,28 @@
 UA_StatusCode
 processOPN_AsymHeader(void *application, UA_SecureChannel *channel,
                       const UA_AsymmetricAlgorithmSecurityHeader *asymHeader) {
-    if(channel->securityPolicy)
-        return UA_STATUSCODE_GOOD;
-
-    /* Iterate over available endpoints and choose the correct one */
     UA_Server *server = (UA_Server *)application;
     UA_ServerConfig *sc = &server->config;
+
+    if(channel->securityPolicy) {
+        const UA_SecurityPolicy *sp = channel->securityPolicy;
+        if(!UA_SecurityPolicy_isPqcIssue(sp))
+            return UA_STATUSCODE_GOOD;
+        /* The channel already has a bound peer. A signed Renew must present
+         * that exact peer under the same policy with current trust. */
+        if(!UA_String_equal(&asymHeader->securityPolicyUri, &sp->policyUri) ||
+           sp->compareCertThumbprint(sp, &asymHeader->receiverCertificateThumbprint) !=
+               UA_STATUSCODE_GOOD ||
+           sp->compareCertificate(sp, channel->channelContext, &asymHeader->senderCertificate) !=
+               UA_STATUSCODE_GOOD ||
+           validateCertificate(server, &sc->secureChannelPKI, channel, NULL,
+                               "RenewSecureChannel", NULL, asymHeader->senderCertificate) !=
+               UA_STATUSCODE_GOOD)
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        return UA_STATUSCODE_GOOD;
+    }
+
+    /* Iterate over available endpoints and choose the correct one */
     UA_SecurityPolicy *securityPolicy = NULL;
     for(size_t i = 0; i < sc->securityPoliciesSize; ++i) {
         UA_SecurityPolicy *policy = &sc->securityPolicies[i];
@@ -108,8 +124,8 @@ Service_OpenSecureChannel(UA_Server *server, UA_SecureChannel *channel,
     const UA_SecurityPolicy *sp = channel->securityPolicy;
 
     if(UA_SecurityPolicy_isPqcIssue(sp) &&
-       (request->requestType != UA_SECURITYTOKENREQUESTTYPE_ISSUE ||
-        request->clientProtocolVersion != 0 ||
+       (request->clientProtocolVersion != 0 ||
+        request->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT ||
         !UA_NodeId_isNull(&request->requestHeader.authenticationToken) ||
         request->clientNonce.length != sp->nonceLength)) {
         response->responseHeader.serviceResult = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
@@ -159,6 +175,15 @@ Service_OpenSecureChannel(UA_Server *server, UA_SecureChannel *channel,
             return;
         }
 
+        /* Renew only while the channel has a valid active token and room for
+         * another one. Housekeeping may switch to a prepared token on expiry. */
+        if(UA_SecurityPolicy_isPqcIssue(sp) &&
+           (UA_SecureChannel_checkTimeout(channel, el->dateTime_nowMonotonic(el)) ||
+            channel->renewState != UA_SECURECHANNELRENEWSTATE_NORMAL)) {
+            response->responseHeader.serviceResult = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+            return;
+        }
+
         /* Check whether the nonce was reused */
         if(channel->securityMode != UA_MESSAGESECURITYMODE_NONE &&
            UA_ByteString_equal(&channel->remoteNonce, &request->clientNonce)) {
@@ -199,7 +224,12 @@ Service_OpenSecureChannel(UA_Server *server, UA_SecureChannel *channel,
     channel->remoteNonce = request->clientNonce;
     UA_ByteString_init(&request->clientNonce);
 
-    response->responseHeader.serviceResult = UA_SecureChannel_generateLocalNonce(channel);
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp))
+        response->responseHeader.serviceResult = UA_SecureChannel_generatePqcServerNonce(channel);
+    else
+#endif
+        response->responseHeader.serviceResult = UA_SecureChannel_generateLocalNonce(channel);
     if(response->responseHeader.serviceResult != UA_STATUSCODE_GOOD) {
         UA_LOG_ERROR_CHANNEL(sc->logging, channel,
                              "OpenSecureChannel: Cannot generate the local nonce");
@@ -215,7 +245,7 @@ Service_OpenSecureChannel(UA_Server *server, UA_SecureChannel *channel,
         UA_ByteString_copy(&channel->localNonce, &response->serverNonce);
     UA_CHECK_STATUS(response->responseHeader.serviceResult, return);
 
-    /* The experimental Issue is committed after the response has been signed
+    /* The experimental token is installed after the response has been signed
      * and accepted by the connection manager. */
     if(UA_SecurityPolicy_isPqcIssue(sp))
         return;

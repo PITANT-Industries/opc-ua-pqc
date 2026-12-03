@@ -154,6 +154,9 @@ struct UA_Client {
     /* SecureChannel */
     UA_SecureChannel channel;
     UA_UInt32 requestId; /* Unique, internally defined for each request */
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    UA_UInt32 pqcOpenRequestId; /* Outstanding Issue or Renew */
+#endif
     UA_DateTime nextChannelRenewal;
 
     /* Reverse connect (listen) connections */

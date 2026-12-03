@@ -214,13 +214,160 @@ START_TEST(nativeKeySchedule) {
 }
 END_TEST
 
+static void
+decodeHex(UA_Byte *out, size_t size, const char *hex) {
+    size_t decoded = 0;
+    ck_assert_int_eq(OPENSSL_hexstr2buf_ex(out, size, &decoded, hex, 0), 1);
+    ck_assert_uint_eq(decoded, size);
+}
+
+START_TEST(nativeProtectedChunk) {
+    /* Frozen MSG and rollover MSG from tests/pqc-vectors/traffic/msg-02.json. */
+    static const char *const wireHex[] = {
+        "4d5347466d0000004433221188776655c85a510f6ef182b575385a7f81541c93170b799035ce36f0f"
+        "5bdcbc05486ebdb9e078cb50d8dd97c8a3857e7deee327a04e9c0d33db1626cf741d48d731bd105"
+        "cae5ab5ab4658c57b38c09dbb653a1d8eee39dc17a26e63ad0cf42f25c",
+        "4d5347466d0000004433221188776655df393fa28c1610401966f646b0bfe306512505a4f42243a69"
+        "132b3ab0b4e7dc6beb5f7c9fb685fd795bb1ad284a2f2e822ce3cba358088154b9f7edb7e83b2cf"
+        "75f5d36e6d0e889bb9170f9a3e90a68a936d15a326fb77f3ed81e49c34"
+    };
+    static const char serviceHex[] =
+        "0100ac010000000db3d31d83dd010200000000000000ffffffff88130000000000180000006f70632e"
+        "7463703a2f2f6c6f63616c686f73743a343834300000000000000000";
+
+    Identity client = makeIdentity(UA_APPLICATIONTYPE_CLIENT);
+    Identity server = makeIdentity(UA_APPLICATIONTYPE_SERVER);
+    UA_TrustListDataType list;
+    UA_TrustListDataType_init(&list);
+    list.trustedCertificatesSize = 1;
+    list.trustedCertificates = &server.binding.certificate;
+    list.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES;
+    UA_SecurityPolicy clientPolicy, serverPolicy;
+    GOOD(makePolicy(&clientPolicy, &client, &server, &list));
+    list.trustedCertificates = &client.binding.certificate;
+    GOOD(makePolicy(&serverPolicy, &server, &client, &list));
+
+    PqcOpenChannel sending, receiving;
+    memset(&sending, 0, sizeof(sending));
+    memset(&receiving, 0, sizeof(receiving));
+    sending.state = PQC_OPEN_KEYS_READY;
+    receiving.state = PQC_OPEN_SERVER_SENT;
+    sending.keysPending = receiving.keysPending = true;
+    decodeHex(sending.traffic.clientToServer, sizeof(sending.traffic.clientToServer),
+              "037aff167ade38f789b266e64b3586667d788072f93190c700c361ad941f7245"
+              "6018ed5a6de1208b72bfca09");
+    receiving.traffic = sending.traffic;
+    const UA_UInt32 tokenId = 0x55667788;
+    GOOD(clientPolicy.pqcInstallToken(&clientPolicy, &sending, tokenId));
+    GOOD(serverPolicy.pqcInstallToken(&serverPolicy, &receiving, tokenId));
+    ck_assert(!sending.keysPending);
+    const UA_PqcTrafficKeys zeroKeys = {0};
+    ck_assert_mem_eq(&sending.traffic, &zeroKeys, sizeof(zeroKeys));
+
+    for(UA_UInt32 epoch = 0; epoch < 2; ++epoch) {
+        UA_UInt32 seq = 2 - epoch; /* Sequence 2 after Issue, 1 after rollover. */
+        UA_Byte expected[109], plain[109] = {0}, actual[109];
+        decodeHex(expected, sizeof(expected), wireHex[epoch]);
+        memcpy(plain, expected, 16);
+        plain[16] = (UA_Byte)seq;
+        plain[20] = 2; /* Request ID. */
+        decodeHex(&plain[24], 69, serviceHex);
+        memcpy(actual, plain, sizeof(actual));
+        UA_ByteString packet = {sizeof(actual), actual};
+        GOOD(clientPolicy.pqcProtectChunk(&clientPolicy, &sending, tokenId, seq, epoch, &packet));
+        ck_assert_mem_eq(actual, expected, sizeof(expected));
+
+        /* A changed tag or authenticated channel ID must leave ciphertext and
+         * receive accounting intact. */
+        const size_t alteredOctets[] = {sizeof(actual) - 1, 8};
+        for(size_t i = 0; i < sizeof(alteredOctets) / sizeof(alteredOctets[0]); ++i) {
+            UA_Byte altered[sizeof(actual)];
+            memcpy(altered, expected, sizeof(altered));
+            altered[alteredOctets[i]] ^= 1;
+            memcpy(actual, altered, sizeof(actual));
+            ck_assert_uint_eq(serverPolicy.pqcUnprotectChunk(&serverPolicy, &receiving, tokenId,
+                                                             seq, epoch, &packet),
+                              UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+            ck_assert_uint_eq(packet.length, sizeof(actual));
+            ck_assert_mem_eq(actual, altered, sizeof(actual));
+            ck_assert_uint_eq(receiving.current.receive.invocations, epoch);
+        }
+        memcpy(actual, expected, sizeof(actual));
+        GOOD(serverPolicy.pqcUnprotectChunk(&serverPolicy, &receiving, tokenId, seq, epoch, &packet));
+        ck_assert_uint_eq(packet.length, sizeof(actual) - 16);
+        ck_assert_mem_eq(actual, plain, packet.length);
+        ck_assert_uint_eq(sending.current.send.invocations, epoch + 1);
+        ck_assert_uint_eq(receiving.current.receive.invocations, epoch + 1);
+        ck_assert(sending.current.send.blocks == (epoch + 1) * 7);
+        ck_assert(receiving.current.receive.blocks == (epoch + 1) * 7);
+    }
+
+    /* Exercise either-key renewal threshold and both hard limits without loops
+     * or mutable test clocks. Reusing public fixture material is test-only. */
+    UA_Byte testData[109];
+    decodeHex(testData, sizeof(testData), wireHex[0]);
+    UA_ByteString packet = {sizeof(testData), testData};
+    receiving.current.receive.blocks = ((UA_UInt64)3 << 30) - 4097;
+    ck_assert(!serverPolicy.pqcTokenNeedsRenewal(&serverPolicy, &receiving, tokenId));
+    receiving.current.receive.blocks++;
+    ck_assert(serverPolicy.pqcTokenNeedsRenewal(&serverPolicy, &receiving, tokenId));
+    receiving.current.receive.blocks = ((UA_UInt64)1 << 32) - 6;
+    ck_assert_uint_eq(serverPolicy.pqcUnprotectChunk(&serverPolicy, &receiving, tokenId, 2, 0, &packet),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    ck_assert_uint_eq(receiving.current.receive.invocations, 2);
+    sending.current.send.invocations = (3u << 18) - 2;
+    ck_assert(!clientPolicy.pqcTokenNeedsRenewal(&clientPolicy, &sending, tokenId));
+    sending.current.send.invocations++;
+    ck_assert(clientPolicy.pqcTokenNeedsRenewal(&clientPolicy, &sending, tokenId));
+    sending.current.send.invocations = 1u << 20;
+    memset(&testData[16], 0, sizeof(testData) - 16);
+    testData[16] = 2;
+    ck_assert_uint_eq(clientPolicy.pqcProtectChunk(&clientPolicy, &sending, tokenId, 2, 0, &packet),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    ck_assert_uint_eq(sending.current.send.invocations, 1u << 20);
+
+    /* Publishing new keys retains the prior token's usage. A third install
+     * requires explicit retirement, which wipes the retired material. */
+    sending.keysPending = true;
+    sending.traffic = sending.current.keys;
+    sending.traffic.clientToServer[32] ^= 1;
+    ck_assert_uint_eq(clientPolicy.pqcInstallToken(&clientPolicy, &sending, tokenId + 1),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    sending.traffic.clientToServer[0] ^= 1;
+    sending.traffic.serverToClient[0] ^= 2;
+    GOOD(clientPolicy.pqcInstallToken(&clientPolicy, &sending, tokenId + 1));
+    ck_assert(clientPolicy.pqcTokenNeedsRenewal(&clientPolicy, &sending, tokenId));
+    ck_assert(!clientPolicy.pqcTokenNeedsRenewal(&clientPolicy, &sending, tokenId + 1));
+    sending.keysPending = true;
+    sending.traffic = sending.current.keys;
+    sending.traffic.clientToServer[0] ^= 8;
+    sending.traffic.serverToClient[0] ^= 16;
+    ck_assert_uint_eq(clientPolicy.pqcInstallToken(&clientPolicy, &sending, tokenId + 2),
+                      UA_STATUSCODE_BADINVALIDSTATE);
+    clientPolicy.pqcForgetToken(&clientPolicy, &sending, tokenId);
+    ck_assert_uint_eq(sending.previous.id, 0);
+    ck_assert_mem_eq(&sending.previous.keys, &zeroKeys, sizeof(zeroKeys));
+    ck_assert_uint_eq(clientPolicy.pqcProtectChunk(&clientPolicy, &sending, tokenId, 2, 0, &packet),
+                      UA_STATUSCODE_BADSECURECHANNELTOKENUNKNOWN);
+    GOOD(clientPolicy.pqcInstallToken(&clientPolicy, &sending, tokenId + 2));
+
+    OPENSSL_cleanse(&sending, sizeof(sending));
+    OPENSSL_cleanse(&receiving, sizeof(receiving));
+    clientPolicy.clear(&clientPolicy);
+    serverPolicy.clear(&serverPolicy);
+    clearIdentity(&client);
+    clearIdentity(&server);
+}
+END_TEST
+
 int
 main(void) {
-    Suite *suite = suite_create("OPC UA PQC trust and key schedule");
+    Suite *suite = suite_create("OPC UA PQC trust and key material");
     TCase *tc = tcase_create("private policy");
     tcase_add_test(tc, issuedLeafRequiresAuthorizedCrl);
     tcase_add_test(tc, bindingAuthorizationAndTime);
     tcase_add_test(tc, nativeKeySchedule);
+    tcase_add_test(tc, nativeProtectedChunk);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
     srunner_set_fork_status(runner, CK_NOFORK);
