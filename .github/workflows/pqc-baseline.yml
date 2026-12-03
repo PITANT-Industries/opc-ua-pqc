@@ -1,0 +1,46 @@
+name: OPC UA PQC baseline
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  baseline:
+    runs-on: ubuntu-24.04
+    container: debian:trixie-slim
+    timeout-minutes: 15
+    steps:
+      - name: Install build and test dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates check cmake gcc git libc6-dev libpcap-dev \
+            libssl-dev make openssl pkg-config python3
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Exercise ML-KEM and ML-DSA
+        run: |
+          cmake -S tools/pqc -B build/pqc-provider
+          cmake --build build/pqc-provider
+          ctest --test-dir build/pqc-provider --no-tests=error --verbose
+
+      - name: Verify the draft key schedule with Python and OpenSSL
+        run: python3 tests/pqc-vectors/check_key_schedule.py --openssl openssl
+
+      - name: Test an upstream encrypted OPC UA client and server
+        run: |
+          cmake -S . -B build/ua-classical -DCMAKE_BUILD_TYPE=Debug \
+            -DUA_ENABLE_ENCRYPTION=OPENSSL -DUA_BUILD_UNIT_TESTS=ON
+          # v1.5.10 resolves a test plugin include relative to the build tree.
+          CPATH="$PWD/plugins" cmake --build build/ua-classical --parallel 2 \
+            --target check_encryption_aes256sha256rsapss
+          ctest --test-dir build/ua-classical --no-tests=error --output-on-failure \
+            -R '^check_encryption_aes256sha256rsapss$'
