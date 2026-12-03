@@ -1,12 +1,10 @@
 # OPC UA PQC
 
-PITANT Industries is developing an experimental C client and server for native post-quantum OPC UA communication over `opc.tcp`. Development starts from the upstream open62541 v1.5.10 release.
+PITANT Industries is developing an experimental C client and server for native post-quantum OPC UA communication over `opc.tcp`. The fork starts from open62541 v1.5.10 and includes later upstream 1.5 maintenance fixes.
 
-**What works today.** An explicitly configured open62541 client and server can open an experimental SecureChannel over `opc.tcp`. Each side checks the peer's application certificate and provisioned ML-DSA-65 signing key. ML-KEM-768 establishes fresh key material. The loopback test verifies both opening messages against the frozen wire fixtures, exchanges encrypted discovery messages and renews the channel keys on the same connection. Session activation and a typed Read are the next milestone.
+In the end-to-end demo, a client discovers the server, selects the provisioned experimental policy, activates an authenticated application Session and reads the typed `ServerStatus.State` value. The peers renew their SecureChannel token and the same Session reads `Running` again. The same runner checks the classical endpoint and rejection of an untrusted client certificate.
 
-**Planned end-to-end demonstration.** Two applications with provisioned identities select the experimental policy, establish a SecureChannel, read a typed value, renew the channel keys and read again. A client requiring the experimental policy must fail if the peer offers only a classical endpoint.
-
-[Run the live SecureChannel test](doc/pqc-issue.md) · [Engineering roadmap](doc/pqc-project.md) · [Wire and trust decisions](doc/pqc-profile-02.md) · [Work items](https://github.com/PITANT-Industries/opc-ua-pqc/issues)
+[Run the client and server demo](tests/pqc-live/demo/README.md) · [Configure application credentials](doc/pqc-session.md) · [Wire and trust decisions](doc/pqc-profile-02.md) · [Engineering roadmap](doc/pqc-project.md) · [Release validation](doc/pqc-release.md)
 
 ## Upstream open62541
 

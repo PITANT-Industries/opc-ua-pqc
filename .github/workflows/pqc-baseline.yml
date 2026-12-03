@@ -39,7 +39,7 @@ jobs:
           python3 tests/pqc-vectors/opening/check_opening.py --openssl openssl
           python3 tests/pqc-vectors/traffic/check_msg.py
 
-      - name: Check native PQ opening, protected traffic, renewal and classical OPC UA
+      - name: Check native PQ opening, traffic, renewal, Session proofs and classical OPC UA
         run: |
           cmake -S . -B build/ua-classical -DCMAKE_BUILD_TYPE=Debug \
             -DUA_ENABLE_ENCRYPTION=OPENSSL -DUA_BUILD_UNIT_TESTS=ON \
@@ -47,9 +47,12 @@ jobs:
           # v1.5.10 resolves a test plugin include relative to the build tree.
           CPATH="$PWD/plugins" cmake --build build/ua-classical --parallel 2 \
             --target check_pqc_service_wire check_pqc_kem check_pqc_trust \
-                     check_pqc_open_channel check_encryption_aes256sha256rsapss
+                     check_pqc_open_channel check_pqc_session check_encryption_aes256sha256rsapss
           ctest --test-dir build/ua-classical --no-tests=error --output-on-failure \
-            -R '^check_(pqc_service_wire|pqc_kem|pqc_trust|pqc_open_channel|encryption_aes256sha256rsapss)$'
+            -R '^check_(pqc_service_wire|pqc_kem|pqc_trust|pqc_open_channel|pqc_session|encryption_aes256sha256rsapss)$'
+
+      - name: Read and renew under both policies with separate processes
+        run: python3 tests/pqc-live/demo/run.py --build-dir build/pqc-demo
 
       - name: Read from the dual-policy server with an upstream v1.5.10 client
         # Git runs as the container user and checkout is owned by the runner.
