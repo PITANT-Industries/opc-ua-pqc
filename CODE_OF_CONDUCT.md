@@ -34,7 +34,7 @@ This Code of Conduct applies both within project spaces and in public spaces whe
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be reported by contacting the project team at open62541-core@googlegroups.com. The project team will review and investigate all complaints, and will respond in a way that it deems appropriate to the circumstances. The project team is obligated to maintain confidentiality with regard to the reporter of an incident. Further details of specific enforcement policies may be posted separately.
+To report abusive, harassing, or otherwise unacceptable behavior in the PITANT OPC UA PQC repository, use **Report content** on the issue, pull request, or comment and choose **Report to repository admins** when available. Use **Report abuse to GitHub Support** if the repository reporting option is unavailable. The project maintainers will review reports received through the repository and handle the reporter's identity confidentially. [GitHub reporting instructions](https://docs.github.com/en/communities/maintaining-your-safety-on-github/reporting-abuse-or-spam)
 
 Project maintainers who do not follow or enforce the Code of Conduct in good faith may face temporary or permanent repercussions as determined by other members of the project's leadership.
 

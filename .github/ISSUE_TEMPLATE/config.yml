@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Private security reporting
+    url: https://github.com/PITANT-Industries/opc-ua-pqc/blob/main/SECURITY.md
+    about: Follow the private disclosure instructions for a suspected vulnerability.
+  - name: Upstream open62541 issue tracker
+    url: https://github.com/open62541/open62541/issues
+    about: Report problems that also occur on unmodified upstream open62541.

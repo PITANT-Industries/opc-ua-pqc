@@ -6,7 +6,9 @@ Report issues specific to the experimental profile to PITANT Industries.
 Use the repository's [private vulnerability form](https://github.com/PITANT-Industries/opc-ua-pqc/security/advisories/new) once private reporting is enabled for the public release.
 The upstream reporting instructions below apply to open62541.
 
-## Supported Versions
+## Upstream open62541
+
+### Supported Versions
 
 The open62541 releases are organized into release families. The following table
 shows the current nomenclature concerning development and stable release
@@ -25,7 +27,7 @@ Beyond the public Github, you can get professional support for open62541 from
 release families. So software based on open62541 can be deployed and supported
 in the field for many years.
 
-## Reporting a Vulnerability
+### Reporting a Vulnerability
 
 You are invited to disclose your findings privately with one of the following
 mechanisms. **DO NOT OPEN PUBLIC GITHUB ISSUES FOR POTENTIAL VULNERABILITIES.**

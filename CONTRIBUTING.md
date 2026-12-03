@@ -1,4 +1,66 @@
-# Contributing to open62541
+# Contributing to OPC UA PQC
+
+OPC UA PQC is an experimental open62541 fork maintained by PITANT Industries.
+The current profile targets native OPC UA over `opc.tcp` and pins revision
+`draft-liu-iotops-pqc-uasc-02`. Contributions to the demo, interoperability,
+benchmarks, documentation, and regression tests are welcome.
+[Profile and identity model](doc/pqc-profile-02.md)
+
+## Find work and submit a change
+
+1. Check existing issues before starting. Use the issue chooser for ordinary
+   bugs and proposals. For a suspected vulnerability, follow the private
+   reporting route in the security policy.
+   [Issue chooser](https://github.com/PITANT-Industries/opc-ua-pqc/issues/new/choose) ·
+   [Security policy](SECURITY.md)
+2. Fork and clone `PITANT-Industries/opc-ua-pqc`, then create a topic branch
+   from `main`. Use a full clone when running the stock-client check, which
+   needs the pinned upstream commit in the history.
+3. Keep the change focused. Open a proposal first when changing the
+   provisional policy URI, signed inputs, wire format, trust decisions, or
+   public API. Explain how the change affects the current draft profile and
+   classical clients.
+4. Open a pull request from your fork into `PITANT-Industries/opc-ua-pqc:main`.
+   Link the relevant issue and report what you tested. Maintainers review
+   changes and merge after the applicable checks pass.
+   [Pull requests](https://github.com/PITANT-Industries/opc-ua-pqc/pulls)
+
+Follow the project's code of conduct and use the existing code style.
+Preserve copyright and license notices in the files you touch. Use
+`SPDX-License-Identifier: MPL-2.0` for new fork source and preserve the
+applicable license and notices on separately licensed files. Identify the
+source, revision, and license of contributed third-party material, including
+test fixtures. Submit material you are authorized to share under its applicable
+license. Share synthetic or disposable test data in public submissions.
+[Code of conduct](CODE_OF_CONDUCT.md) · [Code style](#code-style) ·
+[MPL-2.0](LICENSE) · [CC0](LICENSE-CC0) · [Dependency notices](deps/README.md)
+
+## Run the checks
+
+Use CMake, a C compiler, Python 3.9 or later, OpenSSL 3.5 or later with
+development headers, Git, and tar. From the repository root, run the
+separate-process demo and then the stock-client compatibility check.
+
+```sh
+python3 tests/pqc-live/demo/run.py --build-dir build/pqc-demo
+python3 tests/pqc-live/stock/run.py
+```
+
+The demo exercises authenticated Read → Renew → Read over loopback, the
+classical control, and rejection of an untrusted application. For wire or
+cryptographic changes, also run the fixture checks and affected native tests.
+When reporting results, include the commit, OS and architecture, OpenSSL
+version, and whether the peer came from this fork, stock open62541, or an
+independent implementation.
+[Demo](tests/pqc-live/demo/README.md) · [Wire fixtures](tests/pqc-vectors/README.md) ·
+[Stock-client check](tests/pqc-live/stock/README.md) ·
+[Native build and CI commands](.github/workflows/pqc-baseline.yml)
+
+## Upstream open62541 contribution guide
+
+Use the inherited guide below for changes submitted to upstream open62541,
+including its contributor agreement process.
+[Upstream repository](https://github.com/open62541/open62541)
 
 Contributions to open62541 include code, documentation, answering user
 questions, running the project's infrastructure, and advocating for all types of
@@ -16,7 +78,7 @@ Your friendly open62541 community!
 
 ## Code of Conduct
 
-The open62541 project has a [Code of Conduct](./CODE_OF_CONDUCT.md) that *all*
+The open62541 project has a [Code of Conduct](https://github.com/open62541/open62541/blob/1.5/CODE_OF_CONDUCT.md) that *all*
 contributors are expected to follow. This code describes the *minimum* behavior
 expectations for all contributors.
 
