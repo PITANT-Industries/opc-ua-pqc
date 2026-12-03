@@ -2,6 +2,7 @@
 """Run the separate-process Session demo with temporary loopback identities."""
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import math
 import os
@@ -52,7 +53,7 @@ def result_record(output, marker):
     raise RuntimeError(f"Process did not report {marker.strip()}")
 
 
-def exercise(build_dir, identities, policy, lifetime_ms, untrusted=None):
+def exercise(build_dir, identities, policy, lifetime_ms, clients=1, untrusted=None):
     port = listen_port()
     lifetime = str(lifetime_ms)
     path = identities / "server.log"
@@ -71,15 +72,23 @@ def exercise(build_dir, identities, policy, lifetime_ms, untrusted=None):
             command = [str(build_dir / "demo_client"), port, lifetime, policy]
             if untrusted is not None:
                 command.append("reject-untrusted")
-            client = subprocess.run(
-                command, cwd=untrusted or identities,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, timeout=max(20, 10 + lifetime_ms / 500),
-            )
-            if client.returncode:
-                raise RuntimeError(client.stdout[-6000:] + "\nServer log\n" +
-                                   path.read_text(errors="replace")[-6000:])
-            result = result_record(client.stdout, "DEMO_RESULT ")
+
+            def run_client(number):
+                client = subprocess.run(
+                    command, cwd=untrusted or identities,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    text=True, timeout=max(20, 10 + lifetime_ms / 500),
+                )
+                if client.returncode:
+                    raise RuntimeError(f"Client {number} failed\n" + client.stdout[-6000:] +
+                                       "\nServer log\n" + path.read_text(errors="replace")[-6000:])
+                return result_record(client.stdout, "DEMO_RESULT ")
+
+            if clients == 1:
+                results = [run_client(1)]
+            else:
+                with ThreadPoolExecutor(max_workers=clients) as workers:
+                    results = list(workers.map(run_client, range(1, clients + 1)))
         finally:
             if server.poll() is None:
                 server.terminate()
@@ -91,17 +100,27 @@ def exercise(build_dir, identities, policy, lifetime_ms, untrusted=None):
     if server.returncode:
         raise RuntimeError("Server shutdown failed\n" + path.read_text(errors="replace")[-6000:])
     if untrusted is not None:
-        return result
+        return results
+    original_tokens = set()
+    renewed_tokens = set()
+    for result in results:
+        if (result["policy"] != policy or result["state"] != "Running" or
+                not result["same_session"] or result["token_before"] == result["token_after"]):
+            raise RuntimeError("Client did not demonstrate Read, Renew and Read on the same Session")
+        original_tokens.add(result["token_before"])
+        renewed_tokens.add(result["token_after"])
+    if len(original_tokens | renewed_tokens) != 2 * clients:
+        raise RuntimeError("Expected distinct issued and renewed channel tokens for every client")
     sizes = {f"{role}_certificate_der_bytes": (identities / f"{role}.der").stat().st_size
              for role in ("client", "server")}
     if policy == "pqc":
         sizes.update({f"{role}_mldsa65_public_key_bytes": (identities / f"{role}.raw").stat().st_size
                       for role in ("client", "server")})
-    return {**result, **result_record(path.read_text(errors="replace"), "DEMO_SERVER_RESULT "),
-            "public_credentials": sizes}
+    server_result = result_record(path.read_text(errors="replace"), "DEMO_SERVER_RESULT ")
+    return [{**result, **server_result, "public_credentials": sizes} for result in results]
 
 
-def summarize(results):
+def summarize(results, clients):
     stages = ("discovery", "connect", "read_before", "renew", "read_after")
     for policy, samples in results.items():
         stats = {}
@@ -111,7 +130,8 @@ def summarize(results):
                 "p50_ms": statistics.median(times),
                 "p95_ms": times[math.ceil(0.95 * len(times)) - 1],
             }
-        print("DEMO_SUMMARY " + json.dumps({"policy": policy, "samples": len(samples), **stats}),
+        print("DEMO_SUMMARY " + json.dumps({"policy": policy, "clients": clients,
+              "samples": len(samples), **stats}),
               flush=True)
 
 
@@ -119,11 +139,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--protocol", choices=("both", "pqc", "classical"), default="both")
     parser.add_argument("--samples", type=int, default=1)
+    parser.add_argument("--clients", type=int, default=1, help="Concurrent client processes per server.")
     parser.add_argument("--lifetime-ms", type=int, default=3000)
     parser.add_argument("--build-dir", type=Path, help="Reuse a CMake output directory across runs.")
     args = parser.parse_args()
     if not 1 <= args.samples <= 100:
         parser.error("--samples must be between 1 and 100")
+    if not 1 <= args.clients <= 16:
+        parser.error("--clients must be between 1 and 16")
     if not 500 <= args.lifetime_ms <= 15000:
         parser.error("--lifetime-ms must be between 500 and 15000")
     policies = ("pqc", "classical") if args.protocol == "both" else (args.protocol,)
@@ -145,11 +168,13 @@ def main():
         results = {policy: [] for policy in policies}
         for sample in range(args.samples):
             for policy in policies:
-                result = exercise(build_dir, identities, policy, args.lifetime_ms)
-                results[policy].append(result)
-                print("DEMO_SAMPLE " + json.dumps({"sample": sample + 1, **result}), flush=True)
-        if args.samples > 1:
-            summarize(results)
+                clients = exercise(build_dir, identities, policy, args.lifetime_ms, clients=args.clients)
+                results[policy].extend(clients)
+                for number, result in enumerate(clients, 1):
+                    print("DEMO_SAMPLE " + json.dumps({"sample": sample + 1, "client": number,
+                          "clients": args.clients, **result}), flush=True)
+        if args.samples * args.clients > 1:
+            summarize(results, args.clients)
         if "pqc" in policies:
             untrusted = work / "substituted-certificate"
             untrusted.mkdir(mode=0o700)
@@ -158,7 +183,7 @@ def main():
             # Only the client's P-256 certificate and corresponding private key differ.
             for name in ("server.der", "server.raw", "client.dsa", "client.raw"):
                 shutil.copyfile(identities / name, untrusted / name)
-            result = exercise(build_dir, identities, "pqc", args.lifetime_ms, untrusted)
+            result, = exercise(build_dir, identities, "pqc", args.lifetime_ms, untrusted=untrusted)
             print("DEMO_REJECTION " + json.dumps(result), flush=True)
 
 
