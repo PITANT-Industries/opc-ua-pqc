@@ -499,7 +499,10 @@ validateCertificate(UA_Server *server, UA_CertificateGroup *cg,
                                  ad->applicationUri);
                 }
             }
-            if(server->config.allowAllCertificateUris <= UA_RULEHANDLING_ABORT) {
+            /* A PQ policy binds the application's URI to its provisioned
+             * certificate. Legacy compatibility settings cannot relax it. */
+            if(server->config.allowAllCertificateUris <= UA_RULEHANDLING_ABORT ||
+               UA_SecurityPolicy_isPqcIssue(securityPolicy)) {
                 if(res == UA_STATUSCODE_BADCERTIFICATEURIINVALID) {
                     return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
                 } else {

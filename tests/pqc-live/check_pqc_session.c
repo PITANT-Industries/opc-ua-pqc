@@ -1,6 +1,9 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
+#include <open62541/plugin/certificategroup_default.h>
 #include <open62541/server_config_default.h>
+#include "server/ua_server_internal.h"
+#include "server/ua_services.h"
 #include "ua_securechannel.h"
 #include <stdlib.h>
 
@@ -174,6 +177,50 @@ START_TEST(rechecks_binary_endpoint_list) {
 }
 END_TEST
 
+START_TEST(rejects_unbound_session_application_uri) {
+    GOOD(configureServer(&server.certificatePrivateKey));
+    sc.allowAllCertificateUris = UA_RULEHANDLING_ACCEPT;
+    UA_NodeId groupId = UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    GOOD(UA_CertificateGroup_Memorystore(&sc.secureChannelPKI, &groupId, &serverTrust,
+                                         sc.logging, NULL));
+    UA_Server *instance = UA_Server_newWithConfig(&sc);
+    ck_assert_ptr_nonnull(instance);
+
+    UA_SecureChannel channel;
+    UA_SecureChannel_init(&channel);
+    UA_ServerConfig *config = UA_Server_getConfig(instance);
+    GOOD(UA_SecureChannel_setSecurityPolicy(&channel,
+        &config->securityPolicies[config->securityPoliciesSize - 1],
+        &client.binding.certificate));
+    channel.state = UA_SECURECHANNELSTATE_OPEN;
+
+    UA_CreateSessionRequest request;
+    UA_CreateSessionRequest_init(&request);
+    request.clientDescription.applicationType = UA_APPLICATIONTYPE_CLIENT;
+    request.clientDescription.applicationUri = UA_STRING("urn:pitant:unbound-client");
+    request.clientCertificate = client.binding.certificate;
+    request.endpointUrl = url;
+    request.requestedSessionTimeout = 1000;
+    UA_Byte nonce[32];
+    request.clientNonce = (UA_ByteString){sizeof(nonce), nonce};
+    GOOD(channel.securityPolicy->generatePqcSessionNonce(channel.securityPolicy,
+                                                         &request.clientNonce));
+
+    UA_CreateSessionResponse response;
+    UA_CreateSessionResponse_init(&response);
+    lockServer(instance);
+    Service_CreateSession(instance, &channel, &request, &response);
+    unlockServer(instance);
+    ck_assert_uint_eq(response.responseHeader.serviceResult,
+                      UA_STATUSCODE_BADCERTIFICATEURIINVALID);
+    ck_assert_uint_eq(instance->sessionCount, 0);
+
+    UA_CreateSessionResponse_clear(&response);
+    UA_SecureChannel_clear(&channel);
+    GOOD(UA_Server_delete(instance));
+}
+END_TEST
+
 int
 main(void) {
     Suite *suite = suite_create("PQC application certificate Session proofs");
@@ -183,6 +230,7 @@ main(void) {
     tcase_add_test(tests, rejects_missing_or_mismatched_certificate_key);
     tcase_add_test(tests, requires_matching_advertisement);
     tcase_add_test(tests, rechecks_binary_endpoint_list);
+    tcase_add_test(tests, rejects_unbound_session_application_uri);
     suite_add_tcase(suite, tests);
     SRunner *runner = srunner_create(suite);
     srunner_run_all(runner, CK_NORMAL);

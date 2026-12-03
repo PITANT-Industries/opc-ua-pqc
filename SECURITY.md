@@ -1,5 +1,11 @@
 # Security Policy
 
+## PITANT experimental post-quantum profile
+
+Report issues specific to the experimental profile to PITANT Industries.
+Use the repository's [private vulnerability form](https://github.com/PITANT-Industries/opc-ua-pqc/security/advisories/new) once private reporting is enabled for the public release.
+The upstream reporting instructions below apply to open62541.
+
 ## Supported Versions
 
 The open62541 releases are organized into release families. The following table
