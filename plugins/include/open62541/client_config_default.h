@@ -21,10 +21,14 @@ UA_ClientConfig_setDefault(UA_ClientConfig *config);
 
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
 /* Configure a disconnected client for a SecureChannel without a Session at
- * exactly this provisioned endpoint. Set the client's application URI first. Use
- * UA_Client_connectSecureChannel. All credential inputs are copied. */
+ * exactly this provisioned endpoint. Use a separate discovery-only client to
+ * obtain GetEndpoints for the approved URL and pass the returned list. The
+ * matching advertisement and credential inputs are copied. Set the client's
+ * application URI first and use UA_Client_connectSecureChannel. */
 UA_StatusCode UA_EXPORT
 UA_ClientConfig_setPqcIssueEndpoint(UA_ClientConfig *config, const UA_String *endpointUrl,
+                                    size_t advertisedEndpointsSize,
+                                    const UA_EndpointDescription *advertisedEndpoints,
                                     const UA_PqcApplicationBinding *local,
                                     const UA_ByteString *localSigningPrivateKey,
                                     const UA_PqcApplicationBinding *peer,

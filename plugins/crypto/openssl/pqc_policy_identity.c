@@ -63,14 +63,35 @@ pqcHostMatches(X509 *cert, const UA_String *hostname) {
 }
 
 static UA_Boolean
-pqcCheckBinding(const UA_PqcApplicationBinding *binding, X509 *cert) {
+pqcHasSubjectAttribute(const X509_NAME *subject, int nid) {
+    int index = X509_NAME_get_index_by_NID(subject, nid, -1);
+    if(index < 0)
+        return false;
+    const ASN1_STRING *value = X509_NAME_ENTRY_get_data(X509_NAME_get_entry(subject, index));
+    return value && ASN1_STRING_length(value) > 0;
+}
+
+static UA_Boolean
+pqcCheckBinding(const UA_PqcApplicationBinding *binding, X509 *cert, int selfSigned) {
     if(!cert || binding->revoked ||
        !binding->signingPublicKey.data || binding->signingPublicKey.length != 1952 ||
-       X509_check_ca(cert) != 0 || !(X509_get_extension_flags(cert) & EXFLAG_KUSAGE) ||
-       !(X509_get_key_usage(cert) & KU_DIGITAL_SIGNATURE) ||
-       !(X509_get_extension_flags(cert) & EXFLAG_XKUSAGE) ||
+       X509_get_version(cert) != X509_VERSION_3 || selfSigned < 0)
+        return false;
+    const X509_NAME *subject = X509_get_subject_name(cert);
+    const uint32_t flags = X509_get_extension_flags(cert);
+    const uint32_t required = EXFLAG_BCONS | EXFLAG_KUSAGE | EXFLAG_XKUSAGE;
+    const uint32_t usage = KU_DIGITAL_SIGNATURE | (selfSigned ? KU_KEY_CERT_SIGN : 0);
+    if((flags & required) != required || (flags & (EXFLAG_INVALID | EXFLAG_CA)) ||
+       X509_get_pathlen(cert) >= 0 || (X509_get_key_usage(cert) & usage) != usage ||
+       !pqcHasSubjectAttribute(subject, NID_commonName) ||
+       !pqcHasSubjectAttribute(subject, NID_organizationName) ||
        !pqcUriMatches(cert, &binding->applicationUri))
         return false;
+    if(!selfSigned) {
+        const ASN1_OCTET_STRING *authorityKeyId = X509_get0_authority_key_id(cert);
+        if(!authorityKeyId || ASN1_STRING_length(authorityKeyId) <= 0)
+            return false;
+    }
     EVP_PKEY *key = X509_get0_pubkey(cert);
     char group[64];
     size_t len = 0;
@@ -181,7 +202,13 @@ UA_PqcPolicy_loadIdentities(UA_PqcPolicyContext *ctx, const UA_PqcApplicationBin
     ctx->validUntil = local->validUntil < peer->validUntil ? local->validUntil : peer->validUntil;
     ctx->localLeaf = pqcParseLeaf(&local->certificate);
     ctx->peerLeaf = pqcParseLeaf(&peer->certificate);
-    if(!pqcCheckBinding(local, ctx->localLeaf) || !pqcCheckBinding(peer, ctx->peerLeaf) ||
+    if(!ctx->localLeaf || !ctx->peerLeaf)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    /* A self-signed leaf still has to be authorized by the peer trust store. */
+    int localSelfSigned = X509_self_signed(ctx->localLeaf, 1);
+    int peerSelfSigned = X509_self_signed(ctx->peerLeaf, 1);
+    if(!pqcCheckBinding(local, ctx->localLeaf, localSelfSigned) ||
+       !pqcCheckBinding(peer, ctx->peerLeaf, peerSelfSigned) ||
        !UA_PqcPolicy_validNow(ctx))
         return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
     ctx->localSigner = pqcReadSigner(key);
@@ -202,12 +229,7 @@ UA_PqcPolicy_loadIdentities(UA_PqcPolicyContext *ctx, const UA_PqcApplicationBin
        !pqcAddCrls(ctx->trust, trust->trustedCrls, trust->trustedCrlsSize) ||
        !pqcAddCrls(ctx->trust, trust->issuerCrls, trust->issuerCrlsSize))
         return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-    /* Verify the signature on a purportedly self-signed pinned end-entity.
-     * The trust store still has to authorize it as a trust anchor. */
-    int selfSigned = X509_self_signed(ctx->peerLeaf, 1);
-    if(selfSigned < 0)
-        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
-    if(!selfSigned || trust->trustedCrlsSize || trust->issuerCrlsSize) {
+    if(!peerSelfSigned || trust->trustedCrlsSize || trust->issuerCrlsSize) {
         if(!X509_STORE_set_flags(ctx->trust, X509_V_FLAG_CRL_CHECK | X509_V_FLAG_CRL_CHECK_ALL))
             return UA_STATUSCODE_BADINTERNALERROR;
     }

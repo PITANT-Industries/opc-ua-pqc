@@ -2022,7 +2022,7 @@ initSecurityPolicy(UA_Client *client) {
            !UA_String_equal(&ep->endpointUrl, &cc->endpointUrl) ||
            !UA_String_equal(&ep->transportProfileUri, &transport) ||
            (ep->server.applicationType != UA_APPLICATIONTYPE_SERVER &&
-            !(pqcSessions && ep->server.applicationType == UA_APPLICATIONTYPE_CLIENTANDSERVER)) ||
+            ep->server.applicationType != UA_APPLICATIONTYPE_CLIENTANDSERVER) ||
            !UA_String_equal(&ep->securityPolicyUri, &cc->endpoint.securityPolicyUri) ||
            !cc->applicationUri.length || !UA_String_equal(&cc->applicationUri, &ep->server.applicationUri))
             return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;

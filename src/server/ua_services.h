@@ -87,7 +87,9 @@ Service_CloseSecureChannel(UA_Server *server, UA_SecureChannel *channel);
 
 /** Session Service Set **/
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
-extern const UA_UserTokenPolicy UA_PqcSession_anonymousPolicy;
+const UA_UserTokenPolicy *
+UA_PqcSession_getAnonymousPolicy(const UA_ServerConfig *config,
+                                 const UA_EndpointDescription *endpoint);
 #endif
 
 void

@@ -20,10 +20,39 @@
 #include "ua_services.h"
 
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
-const UA_UserTokenPolicy UA_PqcSession_anonymousPolicy = {
+static const UA_UserTokenPolicy pqcAnonymousPolicy = {
     .policyId = UA_STRING_STATIC("pqc-session-anonymous"),
     .tokenType = UA_USERTOKENTYPE_ANONYMOUS
 };
+
+const UA_UserTokenPolicy *
+UA_PqcSession_getAnonymousPolicy(const UA_ServerConfig *config,
+                                 const UA_EndpointDescription *endpoint) {
+    const UA_AccessControl *ac = &config->accessControl;
+    if(!ac->activateSession || !ac->userTokenPolicies)
+        return NULL;
+
+    size_t i = 0;
+    for(; i < ac->userTokenPoliciesSize; i++) {
+        if(ac->userTokenPolicies[i].tokenType == UA_USERTOKENTYPE_ANONYMOUS)
+            break;
+    }
+    if(i == ac->userTokenPoliciesSize)
+        return NULL;
+
+    if(endpoint->userIdentityTokensSize == 0)
+        return &pqcAnonymousPolicy;
+    if(endpoint->userIdentityTokensSize != 1 || !endpoint->userIdentityTokens)
+        return NULL;
+
+    const UA_UserTokenPolicy *policy = endpoint->userIdentityTokens;
+    if(policy->tokenType != UA_USERTOKENTYPE_ANONYMOUS ||
+       policy->policyId.length == 0 || !policy->policyId.data ||
+       (policy->securityPolicyUri.length != 0 &&
+        !UA_String_equal(&policy->securityPolicyUri, &endpoint->securityPolicyUri)))
+        return NULL;
+    return policy;
+}
 #endif
 
 void
@@ -827,6 +856,10 @@ selectTokenPolicy(UA_Server *server, UA_SecureChannel *channel,
                   UA_SecurityPolicy **tokenSp) {
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
     if(UA_SecurityPolicy_supportsPqcSessions(channel->securityPolicy)) {
+        const UA_UserTokenPolicy *policy =
+            UA_PqcSession_getAnonymousPolicy(&server->config, ed);
+        if(!policy)
+            return NULL;
         if(identityToken->encoding != UA_EXTENSIONOBJECT_ENCODED_NOBODY) {
             if(identityToken->encoding < UA_EXTENSIONOBJECT_DECODED ||
                identityToken->content.decoded.type != &UA_TYPES[UA_TYPES_ANONYMOUSIDENTITYTOKEN] ||
@@ -834,11 +867,11 @@ selectTokenPolicy(UA_Server *server, UA_SecureChannel *channel,
                 return NULL;
             const UA_AnonymousIdentityToken *anon =
                 (const UA_AnonymousIdentityToken *)identityToken->content.decoded.data;
-            if(!UA_String_equal(&anon->policyId, &UA_PqcSession_anonymousPolicy.policyId))
+            if(!UA_String_equal(&anon->policyId, &policy->policyId))
                 return NULL;
         }
         *tokenSp = channel->securityPolicy;
-        return &UA_PqcSession_anonymousPolicy;
+        return policy;
     }
 #endif
     /* If no UserTokenPolicies are configured in the endpoint, then use

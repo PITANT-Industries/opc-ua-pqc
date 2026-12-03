@@ -20,6 +20,8 @@ Request IDs correlate services and advance independently of chunk sequences. Ini
 
 **Key usage.** Each direction key has two hard limits, 2²⁰ invocations and 2³² charged blocks. Charge each protected chunk `ceil(plaintextBytes / 16) + 2` blocks, including intermediate and abort chunks. Reserve before encryption, atomically across senders, and retain the charge after failure. Check prospective receive limits before decrypting and commit after tag and sequence validation. Use a 600,000 ms requested lifetime by default. Start renewal by the earliest 75% threshold for either direction's usage or the revised lifetime. If fresh keys cannot be activated within the remaining budget and deadline, close the transport. Even a final CLO needs a valid key with sufficient budget. [Draft §§14–16](https://www.ietf.org/archive/id/draft-liu-iotops-pqc-uasc-02.html#section-14)
 
+The experimental client checks the early usage thresholds before a service send and after a receive batch. A burst can cross an early threshold before renewal is scheduled. Both peers enforce the hard limits and token expiry for each protected chunk. Allow for workload-specific renewal headroom when evaluating the profile.
+
 ## Identity, Session and authorization
 
 1. Provision each peer's allowed role, ApplicationUri, authorized X.509 identity, exact policy and 1,952-byte ML-DSA-65 public key through authenticated configuration. Discovery may locate the candidate endpoint. Trust and credential updates require a separately authorized operation.

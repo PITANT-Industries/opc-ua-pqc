@@ -41,9 +41,10 @@ def make_identities(directory):
 
         ssl("genpkey", "-algorithm", "EC", "-pkeyopt", "group:P-256", "-out", role + ".ec")
         ssl("req", "-new", "-x509", "-sha256", "-days", "1", "-key", role + ".ec",
-            "-subj", "/CN=OPC UA stock test " + role, "-outform", "DER", "-out", role + ".der",
+            "-subj", "/O=OPC UA PQC Tests/CN=OPC UA stock test " + role,
+            "-outform", "DER", "-out", role + ".der",
             "-addext", "basicConstraints=critical,CA:FALSE",
-            "-addext", "keyUsage=critical,digitalSignature,nonRepudiation,keyAgreement",
+            "-addext", "keyUsage=critical,digitalSignature,nonRepudiation,keyAgreement,keyCertSign",
             "-addext", "extendedKeyUsage=" + role + "Auth", "-addext",
             "subjectAltName=URI:urn:pitant:stock-test:" + role + ",IP:127.0.0.1")
         ssl("genpkey", "-algorithm", "ML-DSA-65", "-out", role + ".dsa")

@@ -33,7 +33,9 @@ UA_ServerConfig_addPqcIssueEndpoint(UA_ServerConfig *config,
 /* Explicitly enable anonymous-user Sessions for the already provisioned
  * peer application. The additional unencrypted DER or PEM P-256 private key
  * must match local->certificate. Configure Anonymous in accessControl
- * before registering the endpoint. */
+ * before registering the endpoint. An explicit endpoint token list must contain
+ * one Anonymous policy with a nonempty ID and an empty or matching policy URI.
+ * An unset list uses the default experimental Anonymous policy. */
 UA_StatusCode UA_EXPORT
 UA_ServerConfig_addPqcSessionEndpoint(UA_ServerConfig *config,
                                       const UA_PqcApplicationBinding *local,

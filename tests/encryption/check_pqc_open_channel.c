@@ -117,11 +117,33 @@ teardown(void) {
     clearIdentity(&serverId);
 }
 
+static UA_EndpointDescription
+fixtureAdvertisement(const UA_PqcApplicationBinding *peer) {
+    UA_EndpointDescription endpoint;
+    UA_EndpointDescription_init(&endpoint);
+    endpoint.endpointUrl = url;
+    endpoint.server.applicationType = UA_APPLICATIONTYPE_SERVER;
+    endpoint.server.applicationUri = peer->applicationUri;
+    endpoint.serverCertificate = peer->certificate;
+    endpoint.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+    endpoint.securityPolicyUri = UA_STRING(UA_PQC_ISSUE_POLICY_URI);
+    endpoint.transportProfileUri =
+        UA_STRING("http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary");
+    return endpoint;
+}
+
+static UA_StatusCode
+configureClientWithFixture(UA_Client *c, const UA_PqcApplicationBinding *peer,
+                           UA_TrustListDataType *list) {
+    UA_EndpointDescription endpoint = fixtureAdvertisement(peer ? peer : &serverId.binding);
+    return UA_ClientConfig_setPqcIssueEndpoint(UA_Client_getConfig(c), &url, 1, &endpoint,
+                                              &clientId.binding, &clientId.signingPrivateKey,
+                                              peer, list);
+}
+
 static UA_StatusCode
 configureClient(const UA_PqcApplicationBinding *peer, UA_TrustListDataType *list) {
-    return UA_ClientConfig_setPqcIssueEndpoint(UA_Client_getConfig(client), &url,
-                                               &clientId.binding, &clientId.signingPrivateKey,
-                                               peer, list);
+    return configureClientWithFixture(client, peer, list);
 }
 
 static UA_StatusCode
@@ -182,9 +204,54 @@ connectClientChannel(UA_Client *c) {
 
 static UA_StatusCode
 connectChannel(void) {
+    if(!started) {
+        GOOD(UA_Server_run_startup(server));
+        started = true;
+    }
+    return connectClientChannel(client);
+}
+
+static void
+copyAdvertisement(UA_Client *c, void *context, UA_UInt32 requestId, void *message) {
+    (void)c;
+    (void)requestId;
+    const UA_GetEndpointsResponse *response = (const UA_GetEndpointsResponse *)message;
+    GOOD(response->responseHeader.serviceResult);
+    GOOD(UA_GetEndpointsResponse_copy(response, (UA_GetEndpointsResponse *)context));
+}
+
+static void
+configureClientFromDiscovery(UA_TrustListDataType *list) {
     GOOD(UA_Server_run_startup(server));
     started = true;
-    return connectClientChannel(client);
+
+    UA_Client *discoveryClient = UA_Client_new();
+    ck_assert_ptr_nonnull(discoveryClient);
+    UA_Client_getConfig(discoveryClient)->securityMode = UA_MESSAGESECURITYMODE_NONE;
+    GOOD(connectClientChannel(discoveryClient));
+
+    UA_GetEndpointsRequest request;
+    UA_GetEndpointsRequest_init(&request);
+    request.endpointUrl = url;
+    UA_GetEndpointsResponse response;
+    UA_GetEndpointsResponse_init(&response);
+    GOOD(__UA_Client_AsyncService(discoveryClient, &request,
+                                 &UA_TYPES[UA_TYPES_GETENDPOINTSREQUEST],
+                                 copyAdvertisement, &UA_TYPES[UA_TYPES_GETENDPOINTSRESPONSE],
+                                 &response, NULL));
+    UA_DateTime deadline = UA_DateTime_nowMonotonic() + 4 * UA_DATETIME_SEC;
+    while(!response.endpointsSize) {
+        ck_assert_msg(UA_DateTime_nowMonotonic() < deadline, "no endpoint advertisement");
+        UA_Server_run_iterate(server, false);
+        GOOD(UA_Client_run_iterate(discoveryClient, 5));
+    }
+
+    GOOD(UA_ClientConfig_setPqcIssueEndpoint(UA_Client_getConfig(client), &url,
+                                            response.endpointsSize, response.endpoints,
+                                            &clientId.binding, &clientId.signingPrivateKey,
+                                            &serverId.binding, list));
+    UA_GetEndpointsResponse_clear(&response);
+    UA_Client_delete(discoveryClient);
 }
 
 static UA_SecureChannel *
@@ -262,8 +329,8 @@ assertMatchingKeys(const UA_PqcTrafficKeys *cl, const UA_PqcTrafficKeys *sv) {
 
 START_TEST(open_mutually_authenticated_channel) {
     UA_TrustListDataType list = trust(&serverId.binding.certificate, 1);
-    GOOD(configureClient(&serverId.binding, &list));
     GOOD(configureServer(&clientId.binding));
+    configureClientFromDiscovery(&list);
     UA_ServerConfig *sc = UA_Server_getConfig(server);
     UA_ClientConfig *cc = UA_Client_getConfig(client);
     serverPolicy = observePqc(sc->securityPolicies, sc->securityPoliciesSize);
@@ -360,9 +427,7 @@ START_TEST(simultaneous_protected_channels_reassemble_responses) {
     GOOD(configureClient(&serverId.binding, &list));
     GOOD(configureServer(&clientId.binding));
     secondClient = newClient();
-    GOOD(UA_ClientConfig_setPqcIssueEndpoint(UA_Client_getConfig(secondClient), &url,
-                                            &clientId.binding, &clientId.signingPrivateKey,
-                                            &serverId.binding, &list));
+    GOOD(configureClientWithFixture(secondClient, &serverId.binding, &list));
     UA_ServerConfig *sc = UA_Server_getConfig(server);
     sc->tcpBufSize = 8192;
     /* An application name larger than one negotiated chunk forces responses
@@ -452,9 +517,7 @@ START_TEST(lost_renewal_closes_expired_channel_and_allows_fresh_issue) {
     ck_assert_ptr_null(client->channel.channelContext);
 
     secondClient = newClient();
-    GOOD(UA_ClientConfig_setPqcIssueEndpoint(UA_Client_getConfig(secondClient), &url,
-                                            &clientId.binding, &clientId.signingPrivateKey,
-                                            &serverId.binding, &list));
+    GOOD(configureClientWithFixture(secondClient, &serverId.binding, &list));
     GOOD(connectClientChannel(secondClient));
     ck_assert_uint_ne(secondClient->channel.securityToken.channelId, oldChannelId);
     ck_assert_uint_ne(secondClient->channel.securityToken.tokenId, oldTokenId);
@@ -583,6 +646,34 @@ START_TEST(reject_invalid_configuration) {
 }
 END_TEST
 
+START_TEST(issue_requires_matching_advertisement) {
+    UA_TrustListDataType list = trust(&serverId.binding.certificate, 1);
+    const UA_EndpointDescription valid = fixtureAdvertisement(&serverId.binding);
+    UA_EndpointDescription endpoints[2] = {valid, valid};
+    const UA_EndpointDescription *advertisements = endpoints;
+    size_t count = 1;
+    switch(_i) {
+    case 0: count = 0; break;
+    case 1: endpoints[0].securityPolicyUri = UA_SECURITY_POLICY_NONE_URI; break;
+    case 2: endpoints[0].securityMode = UA_MESSAGESECURITYMODE_SIGN; break;
+    case 3: endpoints[0].transportProfileUri = UA_STRING("urn:other-transport"); break;
+    case 4: endpoints[0].endpointUrl = UA_STRING("opc.tcp://localhost:48680"); break;
+    case 5: endpoints[0].server.applicationUri = UA_STRING("urn:other-application"); break;
+    case 6: endpoints[0].serverCertificate = clientId.binding.certificate; break;
+    case 7: endpoints[0].server.applicationType = UA_APPLICATIONTYPE_CLIENT; break;
+    case 8: advertisements = NULL; break;
+    default: count = 2;
+    }
+    ck_assert_uint_ne(UA_ClientConfig_setPqcIssueEndpoint(UA_Client_getConfig(client), &url,
+                                                         count, advertisements, &clientId.binding,
+                                                         &clientId.signingPrivateKey,
+                                                         &serverId.binding, &list),
+                      UA_STATUSCODE_GOOD);
+    /* No configuration is committed until an advertisement matches. */
+    GOOD(configureClient(&serverId.binding, &list));
+}
+END_TEST
+
 int main(void) {
     Suite *suite = suite_create("Post-quantum OpenSecureChannel Issue");
     TCase *tc = tcase_create("native opc.tcp");
@@ -597,6 +688,7 @@ int main(void) {
     tcase_add_loop_test(tc, reject_conflicting_endpoint_configuration, 0, 4);
     tcase_add_loop_test(tc, reject_pqc_requirement_without_plugin, 0, 2);
     tcase_add_loop_test(tc, reject_invalid_configuration, 0, 7);
+    tcase_add_loop_test(tc, issue_requires_matching_advertisement, 0, 10);
     suite_add_tcase(suite, tc);
     SRunner *runner = srunner_create(suite);
     srunner_set_fork_status(runner, CK_NOFORK);

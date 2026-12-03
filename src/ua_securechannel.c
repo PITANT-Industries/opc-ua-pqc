@@ -933,6 +933,13 @@ unpackPayloadMSG(UA_SecureChannel *channel, UA_Chunk *chunk,
     if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy)) {
         if(secureChannelId != channel->securityToken.channelId)
             return UA_STATUSCODE_BADSECURECHANNELIDINVALID;
+        /* Service callbacks can run between records in the same receive
+         * batch. Check expiry against the clock for each protected record. */
+        UA_ConnectionManager *cm = channel->connectionManager;
+        if(cm && cm->eventSource.eventLoop) {
+            UA_EventLoop *el = cm->eventSource.eventLoop;
+            nowMonotonic = el->dateTime_nowMonotonic(el);
+        }
         return unpackPqcPayload(channel, chunk, offset, tokenId, nowMonotonic);
     }
 #endif

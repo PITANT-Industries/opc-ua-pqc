@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include <open62541/client_config_default.h>
+#include <open62541/plugin/accesscontrol_default.h>
 #include <open62541/plugin/certificategroup_default.h>
 #include <open62541/server_config_default.h>
 #include "server/ua_server_internal.h"
@@ -221,6 +222,182 @@ START_TEST(rejects_unbound_session_application_uri) {
 }
 END_TEST
 
+static void
+checkPqcAdvertisement(UA_Server *instance, const UA_UserTokenPolicy *expected) {
+    UA_EndpointDescription *endpoints = NULL;
+    size_t endpointsSize = 0;
+    lockServer(instance);
+    GOOD(setCurrentEndpointsArray(instance, url, NULL, 0,
+                                  &endpoints, &endpointsSize));
+    unlockServer(instance);
+
+    size_t pqcEndpoints = 0;
+    for(size_t i = 0; i < endpointsSize; i++) {
+        UA_EndpointDescription *ep = &endpoints[i];
+        if(!UA_String_equal(&ep->securityPolicyUri, &advertisements[0].securityPolicyUri))
+            continue;
+        ck_assert_ptr_nonnull(expected);
+        ck_assert_uint_eq(ep->userIdentityTokensSize, 1);
+        ck_assert(UA_UserTokenPolicy_equal(ep->userIdentityTokens, expected));
+        pqcEndpoints++;
+    }
+    ck_assert_uint_eq(pqcEndpoints, expected ? 1 : 0);
+    UA_Array_delete(endpoints, endpointsSize, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+}
+
+START_TEST(respects_server_anonymous_policy_configuration) {
+    GOOD(configureServer(&server.certificatePrivateKey));
+    UA_Server *instance = UA_Server_newWithConfig(&sc);
+    ck_assert_ptr_nonnull(instance);
+    UA_ServerConfig *config = UA_Server_getConfig(instance);
+    UA_EndpointDescription *ep = &config->endpoints[config->endpointsSize - 1];
+    checkPqcAdvertisement(instance, &anonymousPolicy);
+
+    UA_UserTokenPolicy custom = anonymousPolicy;
+    custom.policyId = UA_STRING("site-anonymous");
+    GOOD(UA_Array_appendCopy((void**)&ep->userIdentityTokens, &ep->userIdentityTokensSize,
+                             &custom, &UA_TYPES[UA_TYPES_USERTOKENPOLICY]));
+    checkPqcAdvertisement(instance, &custom);
+    custom.securityPolicyUri = ep->securityPolicyUri;
+    UA_UserTokenPolicy *policy = ep->userIdentityTokens;
+    GOOD(UA_String_copy(&custom.securityPolicyUri, &policy->securityPolicyUri));
+    checkPqcAdvertisement(instance, &custom);
+
+    UA_String_clear(&policy->securityPolicyUri);
+    UA_String unsupportedUri = UA_STRING("urn:unsupported-policy");
+    GOOD(UA_String_copy(&unsupportedUri, &policy->securityPolicyUri));
+    checkPqcAdvertisement(instance, NULL);
+    UA_String_clear(&policy->securityPolicyUri);
+
+    policy->tokenType = UA_USERTOKENTYPE_USERNAME;
+    checkPqcAdvertisement(instance, NULL);
+    policy->tokenType = UA_USERTOKENTYPE_ANONYMOUS;
+    UA_String_clear(&policy->policyId);
+    checkPqcAdvertisement(instance, NULL);
+    GOOD(UA_String_copy(&custom.policyId, &policy->policyId));
+    GOOD(UA_Array_appendCopy((void**)&ep->userIdentityTokens, &ep->userIdentityTokensSize,
+                             &custom, &UA_TYPES[UA_TYPES_USERTOKENPOLICY]));
+    checkPqcAdvertisement(instance, NULL);
+
+    GOOD(UA_Array_resize((void**)&ep->userIdentityTokens, &ep->userIdentityTokensSize,
+                         1, &UA_TYPES[UA_TYPES_USERTOKENPOLICY]));
+    custom.securityPolicyUri = UA_STRING_NULL;
+    checkPqcAdvertisement(instance, &custom);
+    GOOD(UA_AccessControl_default(config, false, &UA_SECURITY_POLICY_NONE_URI, 0, NULL));
+    checkPqcAdvertisement(instance, NULL);
+    GOOD(UA_Server_delete(instance));
+}
+END_TEST
+
+START_TEST(activates_session_with_configured_anonymous_policy) {
+    GOOD(configureServer(&server.certificatePrivateKey));
+    UA_NodeId groupId = UA_NS0ID(SERVERCONFIGURATION_CERTIFICATEGROUPS_DEFAULTAPPLICATIONGROUP);
+    GOOD(UA_CertificateGroup_Memorystore(&sc.secureChannelPKI, &groupId, &serverTrust,
+                                         sc.logging, NULL));
+
+    UA_UserTokenPolicy custom = anonymousPolicy;
+    custom.policyId = UA_STRING("site-anonymous");
+    custom.securityPolicyUri = advertisements[0].securityPolicyUri;
+    UA_EndpointDescription *ep = &sc.endpoints[sc.endpointsSize - 1];
+    GOOD(UA_Array_appendCopy((void**)&ep->userIdentityTokens, &ep->userIdentityTokensSize,
+                             &custom, &UA_TYPES[UA_TYPES_USERTOKENPOLICY]));
+    UA_Server *instance = UA_Server_newWithConfig(&sc);
+    ck_assert_ptr_nonnull(instance);
+
+    advertisements[0].userIdentityTokens = &custom;
+    GOOD(configureClient(3, advertisements, &client.certificatePrivateKey));
+    UA_SecureChannel clientChannel, serverChannel;
+    UA_SecureChannel_init(&clientChannel);
+    UA_SecureChannel_init(&serverChannel);
+    UA_ServerConfig *config = UA_Server_getConfig(instance);
+    GOOD(UA_SecureChannel_setSecurityPolicy(&serverChannel,
+        &config->securityPolicies[config->securityPoliciesSize - 1],
+        &client.binding.certificate));
+    GOOD(UA_SecureChannel_setSecurityPolicy(&clientChannel,
+        &cc.securityPolicies[cc.securityPoliciesSize - 1], &server.binding.certificate));
+    serverChannel.state = UA_SECURECHANNELSTATE_OPEN;
+    serverChannel.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
+
+    UA_CreateSessionRequest create;
+    UA_CreateSessionRequest_init(&create);
+    create.clientDescription = cc.clientDescription;
+    create.clientCertificate = client.binding.certificate;
+    create.endpointUrl = url;
+    UA_Byte nonce[32];
+    create.clientNonce = (UA_ByteString){sizeof(nonce), nonce};
+    GOOD(clientChannel.securityPolicy->generatePqcSessionNonce(clientChannel.securityPolicy,
+                                                               &create.clientNonce));
+    UA_CreateSessionResponse created;
+    UA_CreateSessionResponse_init(&created);
+    lockServer(instance);
+    Service_CreateSession(instance, &serverChannel, &create, &created);
+    unlockServer(instance);
+    GOOD(created.responseHeader.serviceResult);
+    GOOD(UA_SecureChannel_verifyPqcSession(&clientChannel, &create.clientNonce,
+                                          &created.serverSignature));
+
+    UA_ActivateSessionRequest activate;
+    UA_ActivateSessionRequest_init(&activate);
+    activate.requestHeader.authenticationToken = created.authenticationToken;
+    UA_AnonymousIdentityToken token = {custom.policyId};
+    UA_ExtensionObject_setValueNoDelete(&activate.userIdentityToken, &token,
+                                        &UA_TYPES[UA_TYPES_ANONYMOUSIDENTITYTOKEN]);
+    GOOD(UA_SecureChannel_signPqcSession(&clientChannel, &created.serverNonce,
+                                        &activate.clientSignature));
+    UA_ActivateSessionResponse activated;
+    UA_ActivateSessionResponse_init(&activated);
+    lockServer(instance);
+    Service_ActivateSession(instance, &serverChannel, &activate, &activated);
+    unlockServer(instance);
+    GOOD(activated.responseHeader.serviceResult);
+
+    UA_CloseSessionRequest close;
+    UA_CloseSessionRequest_init(&close);
+    close.requestHeader.authenticationToken = created.authenticationToken;
+    close.deleteSubscriptions = true;
+    UA_CloseSessionResponse closed;
+    UA_CloseSessionResponse_init(&closed);
+    lockServer(instance);
+    Service_CloseSession(instance, &serverChannel, &close, &closed);
+    unlockServer(instance);
+    GOOD(closed.responseHeader.serviceResult);
+
+    UA_CloseSessionResponse_clear(&closed);
+    UA_ActivateSessionResponse_clear(&activated);
+    UA_ActivateSessionRequest_clear(&activate);
+    UA_CreateSessionResponse_clear(&created);
+    UA_SecureChannel_clear(&serverChannel);
+    UA_SecureChannel_clear(&clientChannel);
+    GOOD(UA_Server_delete(instance));
+}
+END_TEST
+
+START_TEST(none_endpoint_requires_static_rsa_for_password_encryption) {
+    GOOD(configureServer(&server.certificatePrivateKey));
+    sc.allowNonePolicyPassword = false;
+    const UA_UsernamePasswordLogin login = {
+        UA_STRING_STATIC("test-user"), UA_STRING_STATIC("test-password")
+    };
+    GOOD(UA_AccessControl_default(&sc, true, &UA_SECURITY_POLICY_NONE_URI, 1, &login));
+    UA_Server *instance = UA_Server_newWithConfig(&sc);
+    ck_assert_ptr_nonnull(instance);
+    UA_EndpointDescription *endpoints = NULL;
+    size_t endpointsSize = 0;
+    lockServer(instance);
+    ck_assert_ptr_null(getDefaultEncryptedSecurityPolicy(instance, UA_SECURITYPOLICYTYPE_NONE));
+    GOOD(setCurrentEndpointsArray(instance, url, NULL, 0, &endpoints, &endpointsSize));
+    unlockServer(instance);
+    ck_assert_uint_eq(endpointsSize, 2);
+    for(size_t i = 0; i < endpointsSize; i++) {
+        ck_assert_uint_eq(endpoints[i].userIdentityTokensSize, 1);
+        ck_assert_uint_eq(endpoints[i].userIdentityTokens[0].tokenType,
+                          UA_USERTOKENTYPE_ANONYMOUS);
+    }
+    UA_Array_delete(endpoints, endpointsSize, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+    GOOD(UA_Server_delete(instance));
+}
+END_TEST
+
 int
 main(void) {
     Suite *suite = suite_create("PQC application certificate Session proofs");
@@ -231,6 +408,9 @@ main(void) {
     tcase_add_test(tests, requires_matching_advertisement);
     tcase_add_test(tests, rechecks_binary_endpoint_list);
     tcase_add_test(tests, rejects_unbound_session_application_uri);
+    tcase_add_test(tests, respects_server_anonymous_policy_configuration);
+    tcase_add_test(tests, activates_session_with_configured_anonymous_policy);
+    tcase_add_test(tests, none_endpoint_requires_static_rsa_for_password_encryption);
     suite_add_tcase(suite, tests);
     SRunner *runner = srunner_create(suite);
     srunner_run_all(runner, CK_NORMAL);

@@ -16,11 +16,19 @@ typedef struct {
 } Identity;
 
 static void
-addExtension(X509 *cert, int nid, const char *contents) {
-    X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, NULL, nid, contents);
+addIssuerExtension(X509 *cert, X509 *issuer, int nid, const char *contents) {
+    X509V3_CTX context;
+    X509V3_set_ctx(&context, issuer, cert, NULL, NULL, 0);
+    X509V3_set_ctx_nodb(&context);
+    X509_EXTENSION *ext = X509V3_EXT_conf_nid(NULL, &context, nid, contents);
     ck_assert_ptr_nonnull(ext);
     ck_assert_int_eq(X509_add_ext(cert, ext, -1), 1);
     X509_EXTENSION_free(ext);
+}
+
+static void
+addExtension(X509 *cert, int nid, const char *contents) {
+    addIssuerExtension(cert, cert, nid, contents);
 }
 
 /* Fresh self-signed end-entity P-256 leaves, each with exactly one role.
@@ -33,7 +41,7 @@ makeLeafWithKey(UA_Boolean isServer, UA_ByteString *keyDer) {
     X509 *cert = X509_new();
     ck_assert_ptr_nonnull(ec);
     ck_assert_ptr_nonnull(cert);
-    ck_assert_int_eq(X509_set_version(cert, 2), 1);
+    ck_assert_int_eq(X509_set_version(cert, X509_VERSION_3), 1);
     ck_assert_int_eq(ASN1_INTEGER_set(X509_get_serialNumber(cert), serial), 1);
     ck_assert_ptr_nonnull(X509_gmtime_adj(X509_getm_notBefore(cert), -60));
     ck_assert_ptr_nonnull(X509_gmtime_adj(X509_getm_notAfter(cert), 7200));
@@ -43,10 +51,14 @@ makeLeafWithKey(UA_Boolean isServer, UA_ByteString *keyDer) {
     snprintf(cn, sizeof(cn), "PQC test %s %ld", isServer ? "server" : "client", serial);
     ck_assert_int_eq(X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
                                                 (const unsigned char*)cn, -1, -1, 0), 1);
+    ck_assert_int_eq(X509_NAME_add_entry_by_txt(name, "O", MBSTRING_ASC,
+        (const unsigned char*)"OPC UA PQC Tests", -1, -1, 0), 1);
     ck_assert_int_eq(X509_set_issuer_name(cert, name), 1);
     addExtension(cert, NID_basic_constraints, "critical,CA:FALSE");
-    addExtension(cert, NID_key_usage, "critical,digitalSignature");
+    addExtension(cert, NID_key_usage, "critical,digitalSignature,keyCertSign");
     addExtension(cert, NID_ext_key_usage, isServer ? "serverAuth" : "clientAuth");
+    addExtension(cert, NID_subject_key_identifier, "hash");
+    addExtension(cert, NID_authority_key_identifier, "keyid:always");
     addExtension(cert, NID_subject_alt_name, isServer ?
                  "URI:urn:pitant:pqc:live:server,DNS:localhost" :
                  "URI:urn:pitant:pqc:live:client");

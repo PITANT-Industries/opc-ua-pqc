@@ -332,15 +332,12 @@ getDefaultEncryptedSecurityPolicy(UA_Server *server,
     (void)type;
     for(size_t i = 0; i < server->config.securityPoliciesSize; i++) {
         UA_SecurityPolicy *sp = &server->config.securityPolicies[i];
-        if(sp->policyType == UA_SECURITYPOLICYTYPE_NONE)
-            continue;
         /* This SecurityPolicy is used to secure a UserIdentityToken on top of a
          * #None SecureChannel (the only situation this function is called for).
-         * ECC and RSA-DH policies use ephemeral key agreement that must be
-         * bound to a secured SecureChannel - they must never be used to secure
-         * an auth token over #None. Only the static-RSA encryption policies
-         * (e.g. Basic256Sha256, Aes*_RsaOaep/RsaPss) qualify. */
-        if(UA_SecurityPolicy_isEcc(sp) || UA_SecurityPolicy_isEnhancedSecurity(sp))
+         * Only the static-RSA encryption policies (e.g. Basic256Sha256,
+         * Aes*_RsaOaep/RsaPss) qualify. */
+        if(sp->policyType != UA_SECURITYPOLICYTYPE_RSA ||
+           UA_SecurityPolicy_isEnhancedSecurity(sp))
             continue;
         /* Return early with Basic256Sha256 when available. "Secure enough" and
          * most clients support it.*/
@@ -513,6 +510,15 @@ setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
             continue;
         }
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+        const UA_UserTokenPolicy *anonymousPolicy = NULL;
+        if(UA_SecurityPolicy_supportsPqcSessions(sp)) {
+            anonymousPolicy = UA_PqcSession_getAnonymousPolicy(sc, ep);
+            if(!anonymousPolicy)
+                continue;
+        }
+#endif
+
         /* Copy into the results */
         for(size_t i = 0; i < clone_times; ++i) {
             /* Copy the endpoint with a current ApplicationDescription */
@@ -531,15 +537,12 @@ setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
              * This also selects an appropriate SecurityPolicy for the
              * AuthenticationToken. */
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
-            if(UA_SecurityPolicy_supportsPqcSessions(sp)) {
-                UA_Array_delete(ed->userIdentityTokens, ed->userIdentityTokensSize,
-                                &UA_TYPES[UA_TYPES_USERTOKENPOLICY]);
-                ed->userIdentityTokens = NULL;
-                ed->userIdentityTokensSize = 0;
-                retval |= UA_Array_appendCopy((void**)&ed->userIdentityTokens,
-                                              &ed->userIdentityTokensSize,
-                                              &UA_PqcSession_anonymousPolicy,
-                                              &UA_TYPES[UA_TYPES_USERTOKENPOLICY]);
+            if(anonymousPolicy) {
+                if(ep->userIdentityTokensSize == 0)
+                    retval |= UA_Array_appendCopy((void**)&ed->userIdentityTokens,
+                                                  &ed->userIdentityTokensSize,
+                                                  anonymousPolicy,
+                                                  &UA_TYPES[UA_TYPES_USERTOKENPOLICY]);
             } else
 #endif
             {

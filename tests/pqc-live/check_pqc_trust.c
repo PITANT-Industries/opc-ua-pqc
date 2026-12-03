@@ -21,7 +21,7 @@ static X509 *
 makeAuthority(EVP_PKEY *key) {
     X509 *cert = X509_new();
     ck_assert_ptr_nonnull(cert);
-    ck_assert_int_eq(X509_set_version(cert, 2), 1);
+    ck_assert_int_eq(X509_set_version(cert, X509_VERSION_3), 1);
     ck_assert_int_eq(ASN1_INTEGER_set(X509_get_serialNumber(cert), 5678), 1);
     ck_assert_ptr_nonnull(X509_gmtime_adj(X509_getm_notBefore(cert), -3600));
     ck_assert_ptr_nonnull(X509_gmtime_adj(X509_getm_notAfter(cert), 86400));
@@ -32,6 +32,8 @@ makeAuthority(EVP_PKEY *key) {
     ck_assert_int_eq(X509_set_issuer_name(cert, name), 1);
     addExtension(cert, NID_basic_constraints, "critical,CA:TRUE");
     addExtension(cert, NID_key_usage, "critical,keyCertSign,cRLSign");
+    addExtension(cert, NID_subject_key_identifier, "hash");
+    addExtension(cert, NID_authority_key_identifier, "keyid:always");
     ck_assert_int_gt(X509_sign(cert, key, EVP_sha256()), 0);
     return cert;
 }
@@ -48,6 +50,14 @@ makeCrl(X509 *ca, EVP_PKEY *signer, X509 *revokedLeaf, long nextUpdate) {
     ck_assert_ptr_nonnull(next);
     ck_assert_int_eq(X509_CRL_set1_lastUpdate(crl, last), 1);
     ck_assert_int_eq(X509_CRL_set1_nextUpdate(crl, next), 1);
+    X509V3_CTX context;
+    X509V3_set_ctx(&context, ca, NULL, NULL, crl, 0);
+    X509V3_set_ctx_nodb(&context);
+    X509_EXTENSION *authorityKeyId = X509V3_EXT_conf_nid(NULL, &context,
+        NID_authority_key_identifier, "keyid:always");
+    ck_assert_ptr_nonnull(authorityKeyId);
+    ck_assert_int_eq(X509_CRL_add_ext(crl, authorityKeyId, -1), 1);
+    X509_EXTENSION_free(authorityKeyId);
     if(revokedLeaf) {
         X509_REVOKED *entry = X509_REVOKED_new();
         ck_assert_ptr_nonnull(entry);
@@ -75,6 +85,13 @@ makePolicy(UA_SecurityPolicy *policy, const Identity *client, const Identity *se
                                       &server->binding, trust, UA_Log_Stdout);
 }
 
+static void
+removeExtension(X509 *cert, int nid) {
+    int index = X509_get_ext_by_NID(cert, nid, -1);
+    ck_assert_int_ge(index, 0);
+    X509_EXTENSION_free(X509_delete_ext(cert, index));
+}
+
 START_TEST(issuedLeafRequiresAuthorizedCrl) {
     Identity client = makeIdentity(UA_APPLICATIONTYPE_CLIENT);
     Identity server = makeIdentity(UA_APPLICATIONTYPE_SERVER);
@@ -85,6 +102,10 @@ START_TEST(issuedLeafRequiresAuthorizedCrl) {
     X509 *leaf = d2i_X509(NULL, &pos, (long)server.binding.certificate.length);
     ck_assert_ptr_nonnull(leaf);
     ck_assert_int_eq(X509_set_issuer_name(leaf, X509_get_subject_name(ca)), 1);
+    removeExtension(leaf, NID_key_usage);
+    addExtension(leaf, NID_key_usage, "critical,digitalSignature");
+    removeExtension(leaf, NID_authority_key_identifier);
+    addIssuerExtension(leaf, ca, NID_authority_key_identifier, "keyid:always");
     ck_assert_int_gt(X509_sign(leaf, issuer, EVP_sha256()), 0);
     UA_ByteString_clear(&server.binding.certificate);
     server.binding.certificate = encodeCertificate(leaf);
@@ -107,6 +128,20 @@ START_TEST(issuedLeafRequiresAuthorizedCrl) {
     GOOD(policy.newChannelContext(&policy, &server.binding.certificate, &channel));
     policy.deleteChannelContext(&policy, channel);
     policy.clear(&policy);
+
+    /* A valid chain and a fresh CRL cannot replace the leaf's authority identifier. */
+    X509 *withoutAuthority = X509_dup(leaf);
+    ck_assert_ptr_nonnull(withoutAuthority);
+    removeExtension(withoutAuthority, NID_authority_key_identifier);
+    ck_assert_int_gt(X509_sign(withoutAuthority, issuer, EVP_sha256()), 0);
+    UA_ByteString withAuthority = server.binding.certificate;
+    server.binding.certificate = encodeCertificate(withoutAuthority);
+    ck_assert_uint_eq(makePolicy(&policy, &client, &server, &list),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    ck_assert_ptr_null(policy.policyContext);
+    UA_ByteString_clear(&server.binding.certificate);
+    server.binding.certificate = withAuthority;
+    X509_free(withoutAuthority);
     UA_ByteString_clear(&crl);
 
     crl = makeCrl(ca, issuer, leaf, 3600);
@@ -131,6 +166,76 @@ START_TEST(issuedLeafRequiresAuthorizedCrl) {
 }
 END_TEST
 
+START_TEST(selfSignedLeafRequiresApplicationCertificateProfile) {
+    Identity client = makeIdentity(UA_APPLICATIONTYPE_CLIENT);
+    Identity server = makeIdentityWithKey(UA_APPLICATIONTYPE_SERVER, true);
+    UA_TrustListDataType list;
+    UA_TrustListDataType_init(&list);
+    list.trustedCertificatesSize = 1;
+    list.trustedCertificates = &server.binding.certificate;
+    list.specifiedLists = UA_TRUSTLISTMASKS_TRUSTEDCERTIFICATES;
+    UA_SecurityPolicy policy;
+    memset(&policy, 0, sizeof(policy));
+    GOOD(makePolicy(&policy, &client, &server, &list));
+    policy.clear(&policy);
+
+    const unsigned char *keyDer = server.certificatePrivateKey.data;
+    EVP_PKEY *key = d2i_AutoPrivateKey(NULL, &keyDer, (long)server.certificatePrivateKey.length);
+    ck_assert_ptr_nonnull(key);
+    UA_ByteString original = server.binding.certificate;
+    enum { MissingCommonName, MissingOrganization, MissingConstraints,
+           MissingCertSign, OlderVersion, CaFlagSet };
+    for(unsigned int defect = MissingCommonName; defect <= CaFlagSet; ++defect) {
+        const unsigned char *pos = original.data;
+        X509 *leaf = d2i_X509(NULL, &pos, (long)original.length);
+        ck_assert_ptr_nonnull(leaf);
+        switch(defect) {
+        case MissingCommonName:
+        case MissingOrganization: {
+            X509_NAME *subject = X509_get_subject_name(leaf);
+            int nid = defect == MissingCommonName ? NID_commonName : NID_organizationName;
+            int index = X509_NAME_get_index_by_NID(subject, nid, -1);
+            ck_assert_int_ge(index, 0);
+            X509_NAME_ENTRY_free(X509_NAME_delete_entry(subject, index));
+            ck_assert_int_eq(X509_set_issuer_name(leaf, subject), 1);
+            break;
+        }
+        case MissingConstraints:
+            removeExtension(leaf, NID_basic_constraints);
+            break;
+        case MissingCertSign:
+            removeExtension(leaf, NID_key_usage);
+            addExtension(leaf, NID_key_usage, "critical,digitalSignature");
+            break;
+        case OlderVersion:
+            /* OpenSSL signs certificates carrying extensions as v3. */
+            while(X509_get_ext_count(leaf) > 0)
+                X509_EXTENSION_free(X509_delete_ext(leaf, 0));
+            ck_assert_int_eq(X509_set_version(leaf, X509_VERSION_2), 1);
+            break;
+        case CaFlagSet:
+            removeExtension(leaf, NID_basic_constraints);
+            addExtension(leaf, NID_basic_constraints, "critical,CA:TRUE");
+            break;
+        }
+        ck_assert_int_gt(X509_sign(leaf, key, EVP_sha256()), 0);
+        if(defect == OlderVersion)
+            ck_assert_int_eq(X509_get_version(leaf), X509_VERSION_2);
+        server.binding.certificate = encodeCertificate(leaf);
+        UA_StatusCode status = makePolicy(&policy, &client, &server, &list);
+        ck_assert_msg(status == UA_STATUSCODE_BADSECURITYCHECKSFAILED,
+                      "certificate defect %u returned %s", defect, UA_StatusCode_name(status));
+        ck_assert_ptr_null(policy.policyContext);
+        UA_ByteString_clear(&server.binding.certificate);
+        X509_free(leaf);
+    }
+    server.binding.certificate = original;
+    EVP_PKEY_free(key);
+    clearIdentity(&client);
+    clearIdentity(&server);
+}
+END_TEST
+
 START_TEST(bindingAuthorizationAndTime) {
     Identity client = makeIdentity(UA_APPLICATIONTYPE_CLIENT);
     Identity server = makeIdentity(UA_APPLICATIONTYPE_SERVER);
@@ -148,6 +253,17 @@ START_TEST(bindingAuthorizationAndTime) {
     server.binding.signingPublicKey = UA_BYTESTRING_NULL;
     ck_assert_uint_ne(makePolicy(&policy, &client, &server, &list), UA_STATUSCODE_GOOD);
     server.binding.signingPublicKey = raw;
+    /* A truncated DER leaf must fail cleanly for either binding. */
+    --client.binding.certificate.length;
+    ck_assert_uint_eq(makePolicy(&policy, &client, &server, &list),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    ck_assert_ptr_null(policy.policyContext);
+    ++client.binding.certificate.length;
+    --server.binding.certificate.length;
+    ck_assert_uint_eq(makePolicy(&policy, &client, &server, &list),
+                      UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+    ck_assert_ptr_null(policy.policyContext);
+    ++server.binding.certificate.length;
     GOOD(makePolicy(&policy, &client, &server, &list));
     UA_ByteString scratch = UA_BYTESTRING_NULL;
     ck_assert_uint_eq(policy.certSignatureAlgorithm.sign(&policy, NULL, &scratch, &scratch),
@@ -365,6 +481,7 @@ main(void) {
     Suite *suite = suite_create("OPC UA PQC trust and key material");
     TCase *tc = tcase_create("private policy");
     tcase_add_test(tc, issuedLeafRequiresAuthorizedCrl);
+    tcase_add_test(tc, selfSignedLeafRequiresApplicationCertificateProfile);
     tcase_add_test(tc, bindingAuthorizationAndTime);
     tcase_add_test(tc, nativeKeySchedule);
     tcase_add_test(tc, nativeProtectedChunk);

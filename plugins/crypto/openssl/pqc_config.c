@@ -109,14 +109,18 @@ UA_ServerConfig_addPqcSessionEndpoint(UA_ServerConfig *config,
 
 static UA_Boolean
 matchesAdvertisement(const UA_EndpointDescription *endpoint, const UA_String *url,
-                     const UA_PqcApplicationBinding *peer) {
-    if(!matchesPqcApplication(&endpoint->server, peer, UA_APPLICATIONTYPE_SERVER) ||
-       !UA_String_equal(&endpoint->endpointUrl, url) ||
-       !UA_String_equal(&endpoint->transportProfileUri, &binaryTransport) ||
-       !UA_String_equal(&endpoint->securityPolicyUri, &pqcPolicyUri) ||
-       endpoint->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT ||
-       !UA_ByteString_equal(&endpoint->serverCertificate, &peer->certificate) ||
-       endpoint->userIdentityTokensSize != 1 || !endpoint->userIdentityTokens)
+                      const UA_PqcApplicationBinding *peer) {
+    return matchesPqcApplication(&endpoint->server, peer, UA_APPLICATIONTYPE_SERVER) &&
+        UA_String_equal(&endpoint->endpointUrl, url) &&
+        UA_String_equal(&endpoint->transportProfileUri, &binaryTransport) &&
+        UA_String_equal(&endpoint->securityPolicyUri, &pqcPolicyUri) &&
+        endpoint->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT &&
+        UA_ByteString_equal(&endpoint->serverCertificate, &peer->certificate);
+}
+
+static UA_Boolean
+hasAnonymousPolicy(const UA_EndpointDescription *endpoint) {
+    if(endpoint->userIdentityTokensSize != 1 || !endpoint->userIdentityTokens)
         return false;
     const UA_UserTokenPolicy *anon = &endpoint->userIdentityTokens[0];
     return anon->tokenType == UA_USERTOKENTYPE_ANONYMOUS &&
@@ -181,7 +185,8 @@ setClientEndpoint(UA_ClientConfig *config, const UA_String *endpointUrl,
                   const UA_PqcApplicationBinding *local,
                   const UA_ByteString *signingKey, const UA_ByteString *certificateKey,
                   const UA_PqcApplicationBinding *peer, const UA_TrustListDataType *trust) {
-    if(!config || !endpointUrl || !endpointUrl->data || !peer ||
+    if(!config || !endpointUrl || !endpointUrl->data || !advertisedEndpointsSize ||
+       !advertisedEndpoints || !peer ||
        peer->role != UA_APPLICATIONTYPE_SERVER || !peer->hostname.data ||
        !matchesPqcApplication(&config->clientDescription, local, UA_APPLICATIONTYPE_CLIENT))
         return UA_STATUSCODE_BADINVALIDARGUMENT;
@@ -199,33 +204,24 @@ setClientEndpoint(UA_ClientConfig *config, const UA_String *endpointUrl,
     if(!peer->applicationUri.data || !peer->certificate.data)
         return UA_STATUSCODE_BADINVALIDARGUMENT;
 
-    UA_EndpointDescription pinned;
-    UA_EndpointDescription_init(&pinned);
-    pinned.endpointUrl = *endpointUrl;
-    pinned.server.applicationType = UA_APPLICATIONTYPE_SERVER;
-    pinned.server.applicationUri = peer->applicationUri;
-    pinned.securityMode = UA_MESSAGESECURITYMODE_SIGNANDENCRYPT;
-    pinned.securityPolicyUri = pqcPolicyUri;
-    pinned.transportProfileUri = binaryTransport;
-    pinned.serverCertificate = peer->certificate;
-
-    const UA_EndpointDescription *selected = &pinned;
+    const UA_EndpointDescription *selected = NULL;
     size_t snapshotSize = 0;
+    for(size_t i = 0; i < advertisedEndpointsSize; i++) {
+        const UA_EndpointDescription *candidate = &advertisedEndpoints[i];
+        if(!UA_String_equal(&candidate->transportProfileUri, &binaryTransport))
+            continue;
+        snapshotSize++;
+        if(!matchesAdvertisement(candidate, endpointUrl, peer))
+            continue;
+        if(selected)
+            return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+        selected = candidate;
+    }
+    if(!selected || (certificateKey && !hasAnonymousPolicy(selected)))
+        return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+
     UA_EndpointDescription *snapshot = NULL;
     if(certificateKey) {
-        selected = NULL;
-        for(size_t i = 0; i < advertisedEndpointsSize; i++) {
-            const UA_EndpointDescription *candidate = &advertisedEndpoints[i];
-            if(UA_String_equal(&candidate->transportProfileUri, &binaryTransport))
-                snapshotSize++;
-            if(matchesAdvertisement(candidate, endpointUrl, peer)) {
-                if(selected)
-                    return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
-                selected = candidate;
-            }
-        }
-        if(!selected)
-            return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
         snapshot = (UA_EndpointDescription *)
             UA_Array_new(snapshotSize, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
         if(!snapshot)
@@ -248,7 +244,8 @@ setClientEndpoint(UA_ClientConfig *config, const UA_String *endpointUrl,
         res = appendPqcPolicy(&config->securityPolicies, &config->securityPoliciesSize,
                              local, signingKey, certificateKey, peer, trust, config->logging);
     if(res != UA_STATUSCODE_GOOD) {
-        UA_Array_delete(snapshot, snapshotSize, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
+        if(snapshot)
+            UA_Array_delete(snapshot, snapshotSize, &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
         UA_EndpointDescription_clear(&endpoint);
         UA_String_clear(&selectedUrl);
         UA_String_clear(&selectedUri);
@@ -278,12 +275,14 @@ setClientEndpoint(UA_ClientConfig *config, const UA_String *endpointUrl,
 
 UA_StatusCode
 UA_ClientConfig_setPqcIssueEndpoint(UA_ClientConfig *config, const UA_String *endpointUrl,
+                                    size_t advertisedEndpointsSize,
+                                    const UA_EndpointDescription *advertisedEndpoints,
                                     const UA_PqcApplicationBinding *local,
                                     const UA_ByteString *localSigningPrivateKey,
                                     const UA_PqcApplicationBinding *peer,
                                     const UA_TrustListDataType *peerTrustList) {
-    return setClientEndpoint(config, endpointUrl, 0, NULL, local,
-                             localSigningPrivateKey, NULL, peer, peerTrustList);
+    return setClientEndpoint(config, endpointUrl, advertisedEndpointsSize, advertisedEndpoints,
+                             local, localSigningPrivateKey, NULL, peer, peerTrustList);
 }
 
 UA_StatusCode
