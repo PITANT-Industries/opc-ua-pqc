@@ -1,13 +1,32 @@
-# Experimental SecureChannel key-schedule vector
+# Experimental SecureChannel tests
+
+The [signed opening pair](opening/README.md) and the [first protected message](traffic/README.md) represent the same offline exchange. It starts with two provisioned applications and ends with a client requesting `GetEndpoints`. All packet bytes, credentials in the packets and the disclosed fixture shared secret are public test material.
+
+From the repository root, run the wire checks with Python 3, the Python `cryptography` package and OpenSSL 3.5+ on PATH.
+
+```sh
+python3 tests/pqc-vectors/check_key_schedule.py --openssl openssl
+python3 tests/pqc-vectors/opening/check_opening.py --openssl openssl
+python3 tests/pqc-vectors/traffic/check_msg.py
+```
+
+To check fresh ML-KEM exchanges and round-trip the fixture service bodies through open62541's native codec, install the [classical unit-test build dependencies](../../doc/pqc-project.md#running-the-initial-checks) and OpenSSL 3.5+ development headers. The build switch opts into the private KEM implementation. It adds no discoverable endpoint.
+
+```sh
+cmake -S . -B build/pqc-native -DCMAKE_BUILD_TYPE=Debug \
+  -DUA_ENABLE_ENCRYPTION=OPENSSL -DUA_BUILD_UNIT_TESTS=ON \
+  -DUA_ENABLE_EXPERIMENTAL_PQC_KEM=ON
+CPATH="$PWD/plugins${CPATH:+:$CPATH}" cmake --build build/pqc-native --parallel 4 \
+  --target check_pqc_service_wire check_pqc_kem
+ctest --test-dir build/pqc-native --no-tests=error --output-on-failure \
+  -R '^check_pqc_(service_wire|kem)$'
+```
+
+## Independent key-schedule vector
 
 This project-authored, noncanonical fixture exercises the key schedule in section 11 of the individual Internet-Draft `draft-liu-iotops-pqc-uasc-02` (24 November 2026). It gives future client and server implementations fixed expected bytes for both directions. All inputs and outputs are public synthetic data. Its scope is key derivation only. [Draft sections 10 and 11](https://www.ietf.org/archive/id/draft-liu-iotops-pqc-uasc-02.html#section-11)
 
-Run from the repository root with Python 3.7 or newer. The second command also invokes the OpenSSL 3.x or newer CLI and checks both results against the same fixture.
-
-```sh
-python3 tests/pqc-vectors/check_key_schedule.py
-python3 tests/pqc-vectors/check_key_schedule.py --openssl openssl
-```
+The standalone `check_key_schedule.py` also runs with Python 3.7+ alone. Pass `--openssl openssl` to verify the fixed results with both implementations.
 
 [key-schedule-02.json](key-schedule-02.json) stores complete input and expected output bytes in hexadecimal. For independent reproduction, each pattern starts at index zero.
 

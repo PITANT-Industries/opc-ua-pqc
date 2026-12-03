@@ -45,7 +45,7 @@ Each work item has acceptance criteria. The first externally meaningful demonstr
 
 | Milestone | Evidence to finish |
 | --- | --- |
-| [1. Freeze the profile and trust model](https://github.com/PITANT-Industries/opc-ua-pqc/issues/1) | Reviewed wire and identity decisions, fixed opening and data-chunk examples, documented differences from upstream. The first directional key-schedule vector is already in the repository. |
+| [1. Freeze the profile and trust model](https://github.com/PITANT-Industries/opc-ua-pqc/issues/1) | [Profile decision and open questions](pqc-profile-02.md), [signed opening pair](../tests/pqc-vectors/opening/README.md) and the [first protected service request](../tests/pqc-vectors/traffic/README.md) are available for the pinned experimental revision. |
 | [2. Implement the authenticated opening](https://github.com/PITANT-Industries/opc-ua-pqc/issues/2) | Two explicitly configured peers verify both identities and negotiate the experimental policy. Wrong or missing credentials and unsupported policies fail closed. |
 | [3. Protect traffic and renew keys](https://github.com/PITANT-Industries/opc-ua-pqc/issues/3) | Directional encrypted messages, clean failure on invalid data, rollover and restart tests, bounded memory and key usage. |
 | [4. Deliver the Read demonstration](https://github.com/PITANT-Industries/opc-ua-pqc/issues/4) | Repeatable native Read before and after renewal, application identity checks and a passing classical-client regression. |
@@ -56,7 +56,7 @@ An experimental source release can describe any open interoperability or device 
 
 ## Running the initial checks
 
-Run the [provider check](../tools/pqc/README.md) to generate fresh keys and exercise encapsulation, decapsulation, signing and verification. Run the [key-schedule test](../tests/pqc-vectors/README.md) to compare both directional keys and IVs with the fixed public fixture.
+Run the [provider check](../tools/pqc/README.md) to exercise the underlying algorithms. The [wire and native test instructions](../tests/pqc-vectors/README.md) cover the signed opening, protected discovery request, native service codec and opt-in ML-KEM component.
 
 For the upstream classical control, install a C compiler, CMake, Python 3, pkg-config, the Check C unit-testing library and OpenSSL development headers. Run from the repository root with local TCP port 4840 available.
 
@@ -71,7 +71,7 @@ ctest --test-dir build/classical --output-on-failure --no-tests=error \
 
 This upstream loopback fixture covers encrypted read/write and renewal. It configures an accept-all certificate group in the fixture, so application trust and revocation need separate evidence. The PQC demonstration must use explicit trust stores. Preserve [MPL-2.0](../LICENSE), [CC0](../LICENSE-CC0) and dependency-specific notices when preparing a distribution.
 
-The initial macOS arm64 baseline passed **103 checks in eight upstream suites** with AppleClang 21.0.0, CMake 4.2.1, Check 0.15.2 and OpenSSL 3.6.4. It exercised P-256/AES-GCM read/write and token renewal, RSA-PSS, P-256, chunking, SecureChannel internals, certificate chains and revocation. To repeat the eight-suite run after configuring the build above, use the following commands. On Linux install libpcap development headers for the upstream test plugins. The [private CI workflow](../.github/workflows/pqc-baseline.yml) runs a smaller RSA-PSS client/server control and both PQC checks on Linux.
+The initial macOS arm64 baseline passed **103 checks in eight upstream suites** with AppleClang 21.0.0, CMake 4.2.1, Check 0.15.2 and OpenSSL 3.6.4. It exercised P-256/AES-GCM read/write and token renewal, RSA-PSS, P-256, chunking, SecureChannel internals, certificate chains and revocation. To repeat the eight-suite run after configuring the build above, use the following commands. On Linux install libpcap development headers for the upstream test plugins. The [private CI workflow](../.github/workflows/pqc-baseline.yml) runs an RSA-PSS client/server control alongside the provider, wire and native component tests on Linux.
 
 ```sh
 CPATH="$PWD/plugins${CPATH:+:$CPATH}" cmake --build build/classical --parallel 4 --target \

@@ -1,0 +1,28 @@
+{
+  "draft": "draft-liu-iotops-pqc-uasc-02",
+  "peers": {
+    "client": {
+      "application_uri": "urn:pitant:opc-ua-pqc:fixture:client",
+      "certificate_sha256": "08bb2bf3844e60f1db187fd2893024539e15f1e7ce2f81388b22c9068516581c",
+      "mldsa_spki_sha256": "9b7eb41aae3ee167ef1b71700eff1af7d0c81d0c169cf494eeb66b4f92708baa"
+    },
+    "server": {
+      "application_uri": "urn:pitant:opc-ua-pqc:fixture:server",
+      "certificate_sha256": "a578c439159f9dfbb5b41fa04d0173866d847dda3358bf6fc733101f21d1ac07",
+      "mldsa_spki_sha256": "002b2b8c79e70f25d7887bb34a530a5f6dd8e78be3cbfcb63d9d44c03ebdfb26"
+    }
+  },
+  "packets": {
+    "request": {
+      "size": 5184,
+      "sha256": "9bdc86b042cf2e1128c98712d2a010149bcecade525ebf796e749deb37b4a102",
+      "signature_input_sha256": "9b1f0e0868190a00916881274267253698dd3a5f832a6a5651d5efb6ce5c701a"
+    },
+    "response": {
+      "size": 5186,
+      "sha256": "69a66caac786b3cb6b8b924a5650b92fcecf9a84befcf1792049ced189277183",
+      "signature_input_sha256": "de8e8f57db0fdfd844c8d86edeee253513e445f87d3bb339429a4b229d4ff3b3"
+    }
+  },
+  "kem_shared_secret": "07753ed37672b7c61a8a3cdd9dcac0644ed7eef31ea22750a9b606497c9dddb2"
+}

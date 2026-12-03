@@ -198,6 +198,8 @@ endif()
 set(UA_ENCRYPTION_PLUGINS "MBEDTLS" "OPENSSL" "LIBRESSL")
 set(UA_ENABLE_ENCRYPTION OFF CACHE STRING "Encryption support (LibreSSL EXPERIMENTAL)")
 SET_PROPERTY(CACHE UA_ENABLE_ENCRYPTION PROPERTY STRINGS "OFF" ${UA_ENCRYPTION_PLUGINS})
+option(UA_ENABLE_EXPERIMENTAL_PQC_KEM
+       "Build draft -02 KEM exchange helpers (OpenSSL 3.5+, no endpoint registration)" OFF)
 option(UA_ENABLE_ENCRYPTION_OPENSSL "Deprecated: Enable encryption support (uses openssl)" OFF)
 mark_as_advanced(UA_ENABLE_ENCRYPTION_OPENSSL)
 option(UA_ENABLE_ENCRYPTION_MBEDTLS "Deprecated: Enable encryption support (uses mbedTLS)" OFF)
@@ -531,10 +533,18 @@ elseif("${UA_ARCHITECTURE}" STREQUAL "win32")
     list(APPEND open62541_LIBRARIES "bcrypt")
 endif()
 
+if(UA_ENABLE_EXPERIMENTAL_PQC_KEM AND NOT UA_ENABLE_ENCRYPTION_OPENSSL)
+    message(FATAL_ERROR "UA_ENABLE_EXPERIMENTAL_PQC_KEM requires UA_ENABLE_ENCRYPTION=OPENSSL")
+endif()
+
 if(UA_ENABLE_ENCRYPTION_OPENSSL)
     # use the OpenSSL encryption library
     # https://cmake.org/cmake/help/v3.13/module/FindOpenSSL.html
-    find_package(OpenSSL REQUIRED)
+    if(UA_ENABLE_EXPERIMENTAL_PQC_KEM)
+        find_package(OpenSSL 3.5 REQUIRED)
+    else()
+        find_package(OpenSSL REQUIRED)
+    endif()
     list(APPEND open62541_LIBRARIES "${OPENSSL_LIBRARIES}")
     list(APPEND pkgcfg_requiresprivate "openssl")
 endif()
@@ -1250,6 +1260,12 @@ if(UA_ENABLE_ENCRYPTION_MBEDTLS OR UA_ENABLE_AMALGAMATION)
          ${PROJECT_SOURCE_DIR}/plugins/crypto/mbedtls/securitypolicy_eccbrainpoolp384r1.c
          ${PROJECT_SOURCE_DIR}/plugins/crypto/mbedtls/create_certificate.c
          ${PROJECT_SOURCE_DIR}/plugins/crypto/mbedtls/certificategroup.c)
+endif()
+
+if(UA_ENABLE_EXPERIMENTAL_PQC_KEM)
+    list(APPEND plugin_sources
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/pqc_kem.h
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/pqc_kem.c)
 endif()
 
 if(UA_ENABLE_ENCRYPTION_OPENSSL OR UA_ENABLE_ENCRYPTION_LIBRESSL OR UA_ENABLE_AMALGAMATION)

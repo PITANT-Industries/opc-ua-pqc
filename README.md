@@ -2,11 +2,11 @@
 
 PITANT Industries is developing an experimental C client and server for native post-quantum OPC UA communication over `opc.tcp`. Development starts from the upstream open62541 v1.5.10 release.
 
-**What works today.** The OpenSSL provider check exercises ML-KEM-768 and ML-DSA-65. A fixed test vector checks the candidate SecureChannel key schedule in both directions. Existing open62541 encrypted sessions provide the classical baseline. The fork does not yet offer a post-quantum endpoint.
+**What works today.** The experimental OpenSSL backend can create and consume fresh ML-KEM-768 opening nonces. Offline tests verify a signed client/server opening and decrypt its first protected `GetEndpoints` request. The native open62541 codec reads and reproduces all three service bodies byte for byte. Live post-quantum endpoint and Session integration are still in development.
 
 **First demonstration.** Two applications with provisioned identities select the experimental policy, establish a SecureChannel, read a typed value, renew the channel keys and read again. A client requiring the experimental policy must fail if the peer offers only a classical endpoint.
 
-[Project scope and engineering roadmap](doc/pqc-project.md) · [Provider check](tools/pqc/README.md) · [Key-schedule fixture](tests/pqc-vectors/README.md) · [Work items](https://github.com/PITANT-Industries/opc-ua-pqc/issues)
+[Engineering roadmap](doc/pqc-project.md) · [Wire and trust decisions](doc/pqc-profile-02.md) · [Run the tests](tests/pqc-vectors/README.md) · [Work items](https://github.com/PITANT-Industries/opc-ua-pqc/issues)
 
 ## Upstream open62541
 

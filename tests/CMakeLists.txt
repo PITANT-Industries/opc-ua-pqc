@@ -242,6 +242,9 @@ endif()
 
 ua_add_test(check_types_custom.c)
 ua_add_test(check_chunking.c)
+ua_add_test(pqc-vectors/check_pqc_service_wire.c)
+target_compile_definitions(check_pqc_service_wire PRIVATE
+    PQC_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/pqc-vectors/")
 ua_add_test(check_utils.c)
 ua_add_test(check_kvm_utils.c)
 ua_add_test(check_util_functions.c)
@@ -562,6 +565,11 @@ endif()
 if(UA_ENABLE_ENCRYPTION_OPENSSL)
     ua_add_test(encryption/check_encryption_eccnistp256_aesgcm.c)
     ua_add_test(encryption/check_encryption_eccnistp256_chachapoly.c)
+endif()
+
+if(UA_ENABLE_EXPERIMENTAL_PQC_KEM)
+    ua_add_test(encryption/check_pqc_kem.c)
+    target_include_directories(check_pqc_kem PRIVATE ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl)
 endif()
 
 if(UA_ENABLE_ENCRYPTION_OPENSSL OR

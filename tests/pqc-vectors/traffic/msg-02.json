@@ -1,0 +1,22 @@
+{
+  "draft": "draft-liu-iotops-pqc-uasc-02",
+  "direction": "c2s",
+  "key": "037aff167ade38f789b266e64b3586667d788072f93190c700c361ad941f7245",
+  "base_iv": "6018ed5a6de1208b72bfca09",
+  "cases": [
+    {
+      "name": "first-msg",
+      "previous_sequence": 1,
+      "previous_epoch": 0,
+      "nonce": "e86f8b0f6de1208b72bfca09",
+      "wire": "4d5347466d0000004433221188776655c85a510f6ef182b575385a7f81541c93170b799035ce36f0f5bdcbc05486ebdb9e078cb50d8dd97c8a3857e7deee327a04e9c0d33db1626cf741d48d731bd105cae5ab5ab4658c57b38c09dbb653a1d8eee39dc17a26e63ad0cf42f25c"
+    },
+    {
+      "name": "first-msg-after-sequence-rollover",
+      "previous_sequence": 4294966271,
+      "previous_epoch": 0,
+      "nonce": "e86f8b0f921edf7473bfca09",
+      "wire": "4d5347466d0000004433221188776655df393fa28c1610401966f646b0bfe306512505a4f42243a69132b3ab0b4e7dc6beb5f7c9fb685fd795bb1ad284a2f2e822ce3cba358088154b9f7edb7e83b2cf75f5d36e6d0e889bb9170f9a3e90a68a936d15a326fb77f3ed81e49c34"
+    }
+  ]
+}
