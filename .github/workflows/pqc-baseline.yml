@@ -25,6 +25,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 0 # The interoperability check builds the pinned upstream revision.
 
       - name: Exercise ML-KEM and ML-DSA
         run: |
@@ -45,6 +46,10 @@ jobs:
             -DUA_ENABLE_EXPERIMENTAL_PQC_KEM=ON
           # v1.5.10 resolves a test plugin include relative to the build tree.
           CPATH="$PWD/plugins" cmake --build build/ua-classical --parallel 2 \
-            --target check_pqc_service_wire check_pqc_kem check_encryption_aes256sha256rsapss
+            --target check_pqc_service_wire check_pqc_kem check_pqc_trust \
+                     check_pqc_open_channel check_encryption_aes256sha256rsapss
           ctest --test-dir build/ua-classical --no-tests=error --output-on-failure \
-            -R '^check_(pqc_service_wire|pqc_kem|encryption_aes256sha256rsapss)$'
+            -R '^check_(pqc_service_wire|pqc_kem|pqc_trust|pqc_open_channel|encryption_aes256sha256rsapss)$'
+
+      - name: Read from the dual-policy server with an upstream v1.5.10 client
+        run: python3 tests/pqc-live/stock/run.py

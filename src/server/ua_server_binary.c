@@ -324,7 +324,11 @@ processOPN(UA_Server *server, UA_SecureChannel *channel,
     /* Error occurred */
     const UA_NodeId *opnRequestId =
         &UA_TYPES[UA_TYPES_OPENSECURECHANNELREQUEST].binaryEncodingId;
-    if(retval != UA_STATUSCODE_GOOD || !UA_NodeId_equal(&requestType, opnRequestId)) {
+    if(retval == UA_STATUSCODE_GOOD &&
+       (!UA_NodeId_equal(&requestType, opnRequestId) ||
+        (UA_SecurityPolicy_isPqcIssue(channel->securityPolicy) && offset != msg->length)))
+        retval = UA_STATUSCODE_BADDECODINGERROR;
+    if(retval != UA_STATUSCODE_GOOD) {
         UA_NodeId_clear(&requestType);
         UA_OpenSecureChannelRequest_clear(&openSecureChannelRequest);
         UA_LOG_WARNING_CHANNEL(server->config.logging, channel,
@@ -357,6 +361,15 @@ processOPN(UA_Server *server, UA_SecureChannel *channel,
                                "Could not send the OPN answer with error code %s",
                                UA_StatusCode_name(retval));
         UA_SecureChannel_shutdown(channel, UA_SHUTDOWNREASON_REJECT);
+    } else if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy)) {
+        /* No protected MSG is available for peer key confirmation at this
+         * stage. Track the Issue token's lifetime until transport closure. */
+        channel->securityToken = channel->altSecurityToken;
+        UA_ChannelSecurityToken_init(&channel->altSecurityToken);
+        channel->renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
+        channel->state = UA_SECURECHANNELSTATE_OPEN;
+        notifySecureChannel(server, channel,
+                            UA_APPLICATIONNOTIFICATIONTYPE_SECURECHANNEL_OPENED);
     }
 
     return retval;

@@ -13,8 +13,23 @@
 #define UA_SERVER_CONFIG_DEFAULT_H_
 
 #include <open62541/server.h>
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+#include <open62541/plugin/securitypolicy_pqc.h>
+#endif
 
 _UA_BEGIN_DECLS
+
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+/* Before server startup, add the experimental Issue-only endpoint for one
+ * provisioned peer. Set the server's application URI first. Other policies
+ * and endpoints remain independently configurable. */
+UA_StatusCode UA_EXPORT
+UA_ServerConfig_addPqcIssueEndpoint(UA_ServerConfig *config,
+                                    const UA_PqcApplicationBinding *local,
+                                    const UA_ByteString *localSigningPrivateKey,
+                                    const UA_PqcApplicationBinding *peer,
+                                    const UA_TrustListDataType *peerTrustList);
+#endif
 
 /**********************/
 /* Default Connection */

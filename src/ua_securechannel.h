@@ -45,6 +45,16 @@ UA_SecurityPolicy_isAead(const UA_SecurityPolicy *policy) {
     return policy != NULL && policy->policyType == UA_SECURITYPOLICYTYPE_ECC_AEAD;
 }
 
+static UA_INLINE UA_Boolean
+UA_SecurityPolicy_isPqcIssue(const UA_SecurityPolicy *policy) {
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    return policy && policy->policyType == UA_SECURITYPOLICYTYPE_PQC_ISSUE;
+#else
+    (void)policy;
+    return false;
+#endif
+}
+
 /* Forward-Declaration so the SecureChannel can point to a singly-linked list of
  * Sessions. This is only used in the server, not in the client. */
 struct UA_Session;

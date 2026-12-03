@@ -228,6 +228,11 @@ addEndpoint(UA_ServerConfig *conf,
     if((UA_UInt32)securityMode < UA_MESSAGESECURITYMODE_NONE ||
        (UA_UInt32)securityMode > UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
         return UA_STATUSCODE_BADSECURITYMODEREJECTED;
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(securityPolicy->policyType == UA_SECURITYPOLICYTYPE_PQC_ISSUE &&
+       securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
+        return UA_STATUSCODE_BADSECURITYMODEREJECTED;
+#endif
 
     /* Test if the endpoint already exists */
     for(size_t i = 0; i < conf->endpointsSize; i++) {
@@ -256,13 +261,13 @@ addEndpoint(UA_ServerConfig *conf,
      * EndpointURL */
     UA_EndpointDescription *endpoint = &conf->endpoints[conf->endpointsSize];
     UA_EndpointDescription_init(endpoint);
-    endpoint->transportProfileUri =
-        UA_STRING_ALLOC("http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary");
+    UA_String transport = UA_STRING("http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary");
+    UA_StatusCode retval = UA_String_copy(&transport, &endpoint->transportProfileUri);
     endpoint->securityMode = securityMode;
     endpoint->securityLevel = securityPolicy->securityLevel;
 
-    UA_StatusCode retval = UA_String_copy(&securityPolicy->policyUri,
-                                          &endpoint->securityPolicyUri);
+    if(retval == UA_STATUSCODE_GOOD)
+        retval = UA_String_copy(&securityPolicy->policyUri, &endpoint->securityPolicyUri);
 
     if(retval == UA_STATUSCODE_GOOD) {
         conf->endpointsSize++;
@@ -604,6 +609,18 @@ UA_ServerConfig_addEndpoint(UA_ServerConfig *config, const UA_String securityPol
     return addEndpoint(config, policy, securityMode);
 }
 
+static UA_StatusCode
+addSecureEndpointModes(UA_ServerConfig *config, const UA_SecurityPolicy *policy) {
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(policy->policyType == UA_SECURITYPOLICYTYPE_PQC_ISSUE)
+        return addEndpoint(config, policy, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
+#endif
+    UA_StatusCode res = addEndpoint(config, policy, UA_MESSAGESECURITYMODE_SIGN);
+    if(res == UA_STATUSCODE_GOOD)
+        res = addEndpoint(config, policy, UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
+    return res;
+}
+
 UA_EXPORT UA_StatusCode
 UA_ServerConfig_addAllEndpoints(UA_ServerConfig *config) {
     /* Populate the endpoints */
@@ -614,12 +631,7 @@ UA_ServerConfig_addAllEndpoints(UA_ServerConfig *config) {
             if(retval != UA_STATUSCODE_GOOD)
                 return retval;
         } else {
-            UA_StatusCode retval =
-                addEndpoint(config, &config->securityPolicies[i], UA_MESSAGESECURITYMODE_SIGN);
-            if(retval != UA_STATUSCODE_GOOD)
-                return retval;
-            retval = addEndpoint(config, &config->securityPolicies[i],
-                                 UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
+            UA_StatusCode retval = addSecureEndpointModes(config, &config->securityPolicies[i]);
             if(retval != UA_STATUSCODE_GOOD)
                 return retval;
         }
@@ -644,14 +656,13 @@ UA_ServerConfig_addAllSecureEndpoints(UA_ServerConfig *config) {
     /* Populate the endpoints */
     for(size_t i = 0; i < config->securityPoliciesSize; ++i) {
         /* Skip the None and all deprecated policies */
-        if(config->securityPolicies[i].securityLevel == 0)
+        if(config->securityPolicies[i].securityLevel == 0
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+           && config->securityPolicies[i].policyType != UA_SECURITYPOLICYTYPE_PQC_ISSUE
+#endif
+        )
             continue;
-        UA_StatusCode retval =
-            addEndpoint(config, &config->securityPolicies[i], UA_MESSAGESECURITYMODE_SIGN);
-        if(retval != UA_STATUSCODE_GOOD)
-            return retval;
-        retval = addEndpoint(config, &config->securityPolicies[i],
-                             UA_MESSAGESECURITYMODE_SIGNANDENCRYPT);
+        UA_StatusCode retval = addSecureEndpointModes(config, &config->securityPolicies[i]);
         if(retval != UA_STATUSCODE_GOOD)
             return retval;
     }

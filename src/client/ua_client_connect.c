@@ -9,6 +9,9 @@
  */
 
 #include <open62541/types.h>
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+#include <open62541/plugin/securitypolicy_pqc.h>
+#endif
 
 #include "open62541/transport_generated.h"
 #include "ua_client_internal.h"
@@ -640,6 +643,27 @@ processOPNResponse(UA_Client *client, const UA_ByteString *message) {
     /* From here on, response has been decoded and must be cleared on every
      * rejection as well as on success. */
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    const UA_SecurityPolicy *sp = client->channel.securityPolicy;
+    if(UA_SecurityPolicy_isPqcIssue(sp)) {
+        if(offset != message->length || client->channel.state != UA_SECURECHANNELSTATE_OPN_SENT ||
+           response.responseHeader.serviceResult != UA_STATUSCODE_GOOD ||
+           response.responseHeader.requestHandle != client->requestId ||
+           response.serverProtocolVersion != 0 ||
+           response.securityToken.channelId != client->channel.securityToken.channelId ||
+           response.securityToken.tokenId == 0 || response.securityToken.revisedLifetime == 0 ||
+           response.serverNonce.length != sp->nonceLength)
+            res = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        else
+            res = sp->decapsulateNonce(sp, client->channel.channelContext, &response.serverNonce);
+        if(res != UA_STATUSCODE_GOOD) {
+            UA_OpenSecureChannelResponse_clear(&response);
+            setConnectStatus(client, UA_STATUSCODE_BADSECURITYCHECKSFAILED);
+            return;
+        }
+    }
+#endif
+
     /* Check whether the nonce was reused */
     if(client->channel.securityMode != UA_MESSAGESECURITYMODE_NONE &&
        UA_ByteString_equal(&client->channel.remoteNonce, &response.serverNonce)) {
@@ -698,7 +722,10 @@ processOPNResponse(UA_Client *client, const UA_ByteString *message) {
 
     /* Compute the new local keys. The remote keys are updated when a message
      * with the new SecurityToken is received. */
-    res = UA_SecureChannel_generateLocalKeys(&client->channel);
+    if(UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy))
+        client->channel.renewState = UA_SECURECHANNELRENEWSTATE_NORMAL;
+    else
+        res = UA_SecureChannel_generateLocalKeys(&client->channel);
     if(res != UA_STATUSCODE_GOOD) {
         UA_OpenSecureChannelResponse_clear(&response);
         setConnectStatus(client, res);
@@ -728,6 +755,8 @@ static UA_StatusCode
 sendOPNAsync(UA_Client *client, UA_Boolean renew) {
     if(!UA_SecureChannel_isConnected(&client->channel))
         return UA_STATUSCODE_BADINTERNALERROR;
+    if(renew && UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy))
+        return UA_STATUSCODE_BADNOTSUPPORTED;
 
     UA_StatusCode res = UA_SecureChannel_generateLocalNonce(&client->channel);
     if(res != UA_STATUSCODE_GOOD)
@@ -755,6 +784,8 @@ sendOPNAsync(UA_Client *client, UA_Boolean renew) {
 
     /* Prepare the entry for the linked list */
     UA_UInt32 requestId = ++client->requestId;
+    if(UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy))
+        opnSecRq.requestHeader.requestHandle = requestId;
 
     /* Send the OPN message */
     UA_LOG_DEBUG(client->config.logging, UA_LOGCATEGORY_SECURECHANNEL,
@@ -801,7 +832,8 @@ __Client_renewSecureChannel(UA_Client *client) {
 UA_StatusCode
 UA_Client_renewSecureChannel(UA_Client *client) {
     lockClient(client);
-    UA_StatusCode res = __Client_renewSecureChannel(client);
+    UA_StatusCode res = UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy) ?
+        UA_STATUSCODE_BADNOTSUPPORTED : __Client_renewSecureChannel(client);
     unlockClient(client);
     return res;
 }
@@ -1864,6 +1896,39 @@ initSecurityPolicy(UA_Client *client) {
     if(secPolicyUri.length == 0)
         secPolicyUri = UA_SECURITY_POLICY_NONE_URI;
     UA_SecurityPolicy *sp = getSecurityPolicy(client, secPolicyUri);
+
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    /* This stage implements Issue only. Require a provisioned destination
+     * even on reconnect; discovery cannot authorize the new policy or key. */
+    UA_ClientConfig *cc = &client->config;
+    static const UA_String pqcUri = UA_STRING_STATIC(UA_PQC_ISSUE_POLICY_URI);
+    UA_Boolean requirePqc = UA_String_equal(&cc->securityPolicyUri, &pqcUri);
+    if(UA_SecurityPolicy_isPqcIssue(sp) || requirePqc) {
+        static const UA_String transport =
+            UA_STRING_STATIC("http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary");
+        const UA_EndpointDescription *ep = &client->endpoint;
+        if(!requirePqc || !UA_SecurityPolicy_isPqcIssue(sp) || !cc->noSession ||
+           cc->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT ||
+           ep->securityMode != cc->securityMode || !ep->endpointUrl.length ||
+           !UA_String_equal(&ep->endpointUrl, &cc->endpointUrl) ||
+           !UA_String_equal(&ep->transportProfileUri, &transport) ||
+           ep->server.applicationType != UA_APPLICATIONTYPE_SERVER ||
+           !UA_String_equal(&ep->securityPolicyUri, &cc->endpoint.securityPolicyUri) ||
+           !cc->applicationUri.length || !UA_String_equal(&cc->applicationUri, &ep->server.applicationUri))
+            return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+        if(UA_CertificateUtils_verifyApplicationUri(
+               &ep->serverCertificate, &cc->applicationUri) != UA_STATUSCODE_GOOD ||
+           UA_CertificateUtils_verifyApplicationUri(
+               &sp->localCertificate, &cc->clientDescription.applicationUri) != UA_STATUSCODE_GOOD)
+            return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
+        /* The supplied endpoint is authoritative. A noSession client must not
+         * send FindServers or GetEndpoints over the Issue-only channel. */
+        UA_String_clear(&client->discoveryUrl);
+        UA_StatusCode urlStatus = UA_String_copy(&ep->endpointUrl, &client->discoveryUrl);
+        if(urlStatus != UA_STATUSCODE_GOOD)
+            return urlStatus;
+    }
+#endif
 
     /* Unknown SecurityPolicy */
     if(!sp) {

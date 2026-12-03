@@ -46,7 +46,7 @@ Each work item has acceptance criteria. The first externally meaningful demonstr
 | Milestone | Evidence to finish |
 | --- | --- |
 | [1. Freeze the profile and trust model](https://github.com/PITANT-Industries/opc-ua-pqc/issues/1) | [Profile decision and open questions](pqc-profile-02.md), [signed opening pair](../tests/pqc-vectors/opening/README.md) and the [first protected service request](../tests/pqc-vectors/traffic/README.md) are available for the pinned experimental revision. |
-| [2. Implement the authenticated opening](https://github.com/PITANT-Industries/opc-ua-pqc/issues/2) | Two explicitly configured peers verify both identities and negotiate the experimental policy. Wrong or missing credentials and unsupported policies fail closed. |
+| [2. Implement the authenticated opening](https://github.com/PITANT-Industries/opc-ua-pqc/issues/2) | Two explicitly configured peers verify both identities and open a channel over TCP. The [live opening check](pqc-issue.md) exercises credential and policy rejection and verifies the received bytes against the reference pair. |
 | [3. Protect traffic and renew keys](https://github.com/PITANT-Industries/opc-ua-pqc/issues/3) | Directional encrypted messages, clean failure on invalid data, rollover and restart tests, bounded memory and key usage. |
 | [4. Deliver the Read demonstration](https://github.com/PITANT-Industries/opc-ua-pqc/issues/4) | Repeatable native Read before and after renewal, application identity checks and a passing classical-client regression. |
 | [5. Verify interoperability and device costs](https://github.com/PITANT-Industries/opc-ua-pqc/issues/5) | An exchange with a separately developed peer in both roles, plus desktop and ARM measurements of connection and renewal latency, memory and traffic against the classical baseline. |
@@ -56,7 +56,7 @@ An experimental source release can describe any open interoperability or device 
 
 ## Running the initial checks
 
-Run the [provider check](../tools/pqc/README.md) to exercise the underlying algorithms. The [wire and native test instructions](../tests/pqc-vectors/README.md) cover the signed opening, protected discovery request, native service codec and opt-in ML-KEM component.
+Run the [live opening](pqc-issue.md) to exercise the native Issue exchange. The [provider check](../tools/pqc/README.md) covers the underlying algorithms. The [wire and component tests](../tests/pqc-vectors/README.md) cover the opening, an offline protected discovery request, the service codec and the ML-KEM adapter.
 
 For the upstream classical control, install a C compiler, CMake, Python 3, pkg-config, the Check C unit-testing library and OpenSSL development headers. Run from the repository root with local TCP port 4840 available.
 

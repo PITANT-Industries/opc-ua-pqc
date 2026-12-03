@@ -2,11 +2,11 @@
 
 PITANT Industries is developing an experimental C client and server for native post-quantum OPC UA communication over `opc.tcp`. Development starts from the upstream open62541 v1.5.10 release.
 
-**What works today.** The experimental OpenSSL backend can create and consume fresh ML-KEM-768 opening nonces. Offline tests verify a signed client/server opening and decrypt its first protected `GetEndpoints` request. The native open62541 codec reads and reproduces all three service bodies byte for byte. Live post-quantum endpoint and Session integration are still in development.
+**What works today.** An explicitly configured open62541 client and server can open an experimental SecureChannel over `opc.tcp`. Each side checks the peer's application certificate and provisioned ML-DSA-65 signing key. ML-KEM-768 establishes fresh key material. The loopback test verifies the two received opening messages against the frozen wire fixtures. Protected application messages, renewal and Sessions are later milestones.
 
-**First demonstration.** Two applications with provisioned identities select the experimental policy, establish a SecureChannel, read a typed value, renew the channel keys and read again. A client requiring the experimental policy must fail if the peer offers only a classical endpoint.
+**Planned end-to-end demonstration.** Two applications with provisioned identities select the experimental policy, establish a SecureChannel, read a typed value, renew the channel keys and read again. A client requiring the experimental policy must fail if the peer offers only a classical endpoint.
 
-[Engineering roadmap](doc/pqc-project.md) · [Wire and trust decisions](doc/pqc-profile-02.md) · [Run the tests](tests/pqc-vectors/README.md) · [Work items](https://github.com/PITANT-Industries/opc-ua-pqc/issues)
+[Run the live opening](doc/pqc-issue.md) · [Engineering roadmap](doc/pqc-project.md) · [Wire and trust decisions](doc/pqc-profile-02.md) · [Work items](https://github.com/PITANT-Industries/opc-ua-pqc/issues)
 
 ## Upstream open62541
 

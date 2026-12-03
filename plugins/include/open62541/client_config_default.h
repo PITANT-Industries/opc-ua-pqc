@@ -10,11 +10,26 @@
 #define UA_CLIENT_CONFIG_DEFAULT_H_
 
 #include <open62541/client.h>
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+#include <open62541/plugin/securitypolicy_pqc.h>
+#endif
 
 _UA_BEGIN_DECLS
 
 UA_StatusCode UA_EXPORT
 UA_ClientConfig_setDefault(UA_ClientConfig *config);
+
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+/* Configure a disconnected client for an Issue-only connection to exactly this
+ * provisioned endpoint. Set the client's application URI first. Use
+ * UA_Client_connectSecureChannel. All credential inputs are copied. */
+UA_StatusCode UA_EXPORT
+UA_ClientConfig_setPqcIssueEndpoint(UA_ClientConfig *config, const UA_String *endpointUrl,
+                                    const UA_PqcApplicationBinding *local,
+                                    const UA_ByteString *localSigningPrivateKey,
+                                    const UA_PqcApplicationBinding *peer,
+                                    const UA_TrustListDataType *peerTrustList);
+#endif
 
 #ifdef UA_ENABLE_ENCRYPTION
 /* Replaces the configured encryption policies. Previous policy arrays are

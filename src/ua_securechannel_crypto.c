@@ -37,6 +37,16 @@ UA_SecureChannel_generateLocalNonce(UA_SecureChannel *channel) {
         UA_CHECK_STATUS(res, return res);
     }
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp)) {
+        if(channel->state == UA_SECURECHANNELSTATE_ACK_SENT)
+            return sp->encapsulateNonce(sp, channel->channelContext, &channel->remoteNonce,
+                                        &channel->localNonce);
+        if(channel->state != UA_SECURECHANNELSTATE_ACK_RECEIVED)
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        return sp->generateNonce(sp, channel->channelContext, &channel->localNonce);
+    }
+#endif
     /* Generate the nonce */
     channel->localNonce.data[0] = 'e';
     channel->localNonce.data[1] = 'p';
@@ -656,6 +666,10 @@ signAndEncryptAsym(UA_SecureChannel *channel, size_t preSignLength,
         UA_ByteString_clear(&channel->firstRequestSignature);
     }
 
+    /* The experimental profile authenticates the opening in cleartext. */
+    if(UA_SecurityPolicy_isPqcIssue(sp))
+        return UA_STATUSCODE_GOOD;
+
     /* Specification part 6, 6.7.4: The OpenSecureChannel Messages are
      * signed and encrypted if the SecurityMode is not None (even if the
      * SecurityMode is SignOnly). */
@@ -907,8 +921,9 @@ decryptAndVerifyChunk(UA_SecureChannel *channel,
     }
 
     /* Decrypt the chunk */
-    if(channel->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT ||
-       messageType == UA_MESSAGETYPE_OPN) {
+    if(!UA_SecurityPolicy_isPqcIssue(sp) &&
+       (channel->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT ||
+        messageType == UA_MESSAGETYPE_OPN)) {
         UA_ByteString cipher = {chunk->length - offset, chunk->data + offset};
         res = encryptionAlgorithm->decrypt(sp, cc, &cipher);
         UA_CHECK_STATUS(res, return res);
@@ -1005,6 +1020,12 @@ decryptAndVerifyChunk(UA_SecureChannel *channel,
 
     /* Compute the padding if the payload is encrypted (not ECC policy) */
     size_t padSize = 0;
+    if(UA_SecurityPolicy_isPqcIssue(sp)) {
+        if(messageType != UA_MESSAGETYPE_OPN || content.length <= offset ||
+           content.data[content.length - 1] != 0)
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        padSize = 1;
+    }
     if((messageType != UA_MESSAGETYPE_OPN &&
         channel->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) ||
        (messageType == UA_MESSAGETYPE_OPN &&

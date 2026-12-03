@@ -54,6 +54,24 @@ processOPN_AsymHeader(void *application, UA_SecureChannel *channel,
     if(!securityPolicy)
         return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
 
+    if(UA_SecurityPolicy_isPqcIssue(securityPolicy)) {
+        /* A policy installed for another purpose must not implicitly expose
+         * a PQ endpoint before the operator explicitly enables one. */
+        size_t i = 0;
+        for(; i < sc->endpointsSize; ++i) {
+            const UA_EndpointDescription *ep = &sc->endpoints[i];
+            if(ep->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT &&
+               UA_String_equal(&ep->securityPolicyUri, &securityPolicy->policyUri))
+                break;
+        }
+        if(i == sc->endpointsSize)
+            return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+        if(asymHeader->senderCertificate.length == 0 ||
+           UA_CertificateUtils_verifyApplicationUri(&securityPolicy->localCertificate,
+                   &sc->applicationDescription.applicationUri) != UA_STATUSCODE_GOOD)
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    }
+
     /* TODO: Check the URI in the certificate */
 
     /* Verify the client certificate (chain).
@@ -63,6 +81,8 @@ processOPN_AsymHeader(void *application, UA_SecureChannel *channel,
         UA_StatusCode res =
             validateCertificate(server, &sc->secureChannelPKI, channel, NULL,
                                 "OpenSecureChannel", NULL, asymHeader->senderCertificate);
+        if(res != UA_STATUSCODE_GOOD && UA_SecurityPolicy_isPqcIssue(securityPolicy))
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
         UA_CHECK_STATUS(res, return res);
     }
 
@@ -86,6 +106,15 @@ Service_OpenSecureChannel(UA_Server *server, UA_SecureChannel *channel,
     UA_ServerConfig *sc = &server->config;
     UA_EventLoop *el = server->config.eventLoop;
     const UA_SecurityPolicy *sp = channel->securityPolicy;
+
+    if(UA_SecurityPolicy_isPqcIssue(sp) &&
+       (request->requestType != UA_SECURITYTOKENREQUESTTYPE_ISSUE ||
+        request->clientProtocolVersion != 0 ||
+        !UA_NodeId_isNull(&request->requestHeader.authenticationToken) ||
+        request->clientNonce.length != sp->nonceLength)) {
+        response->responseHeader.serviceResult = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        return;
+    }
 
     switch(request->requestType) {
     /* Open the channel */
@@ -177,10 +206,6 @@ Service_OpenSecureChannel(UA_Server *server, UA_SecureChannel *channel,
         return;
     }
 
-    /* Update the channel state */
-    channel->renewState = UA_SECURECHANNELRENEWSTATE_NEWTOKEN_SERVER;
-    channel->state = UA_SECURECHANNELSTATE_OPEN;
-
     /* Set the response */
     response->securityToken = channel->altSecurityToken;
     response->securityToken.createdAt = el->dateTime_now(el); /* only for sending */
@@ -189,6 +214,14 @@ Service_OpenSecureChannel(UA_Server *server, UA_SecureChannel *channel,
     response->responseHeader.serviceResult =
         UA_ByteString_copy(&channel->localNonce, &response->serverNonce);
     UA_CHECK_STATUS(response->responseHeader.serviceResult, return);
+
+    /* The experimental Issue is committed after the response has been signed
+     * and accepted by the connection manager. */
+    if(UA_SecurityPolicy_isPqcIssue(sp))
+        return;
+
+    channel->renewState = UA_SECURECHANNELRENEWSTATE_NEWTOKEN_SERVER;
+    channel->state = UA_SECURECHANNELSTATE_OPEN;
 
     /* Success */
     if(request->requestType == UA_SECURITYTOKENREQUESTTYPE_ISSUE) {

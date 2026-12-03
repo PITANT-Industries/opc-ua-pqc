@@ -176,7 +176,10 @@ typedef enum {
     UA_SECURITYPOLICYTYPE_NONE = 0,
     UA_SECURITYPOLICYTYPE_RSA = 1,
     UA_SECURITYPOLICYTYPE_ECC = 2,
-    UA_SECURITYPOLICYTYPE_ECC_AEAD = 3
+    UA_SECURITYPOLICYTYPE_ECC_AEAD = 3,
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    UA_SECURITYPOLICYTYPE_PQC_ISSUE = 4
+#endif
 } UA_SecurityPolicyType;
 
 struct UA_SecurityPolicy {
@@ -330,6 +333,19 @@ struct UA_SecurityPolicy {
      *        allocated by the caller. The buffer is filled with random data. */
     UA_StatusCode (*generateNonce)(const UA_SecurityPolicy *policy,
                                    void *channelContext, UA_ByteString *out);
+
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    /* Experimental native Issue. The client uses generateNonce to generate
+     * its ephemeral public key. The server encapsulates to the authenticated
+     * client key and writes its result into a nonceLength-sized output. The
+     * client consumes the signed response nonce once. Secret state is local
+     * to this channel context. */
+    UA_StatusCode (*encapsulateNonce)(const UA_SecurityPolicy *policy,
+                                      void *channelContext, const UA_ByteString *clientNonce,
+                                      UA_ByteString *serverNonce);
+    UA_StatusCode (*decapsulateNonce)(const UA_SecurityPolicy *policy,
+                                      void *channelContext, const UA_ByteString *serverNonce);
+#endif
 
     /* The length of the nonce used in the SecureChannel */
     size_t nonceLength;

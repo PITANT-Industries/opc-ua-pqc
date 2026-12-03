@@ -44,17 +44,21 @@ UA_SecureChannel_setSecurityPolicy(UA_SecureChannel *channel, UA_SecurityPolicy 
     /* Create the context */
     UA_StatusCode res = sp->newChannelContext(sp, remoteCertificate,
                                               &channel->channelContext);
-    res |= UA_ByteString_copy(remoteCertificate, &channel->remoteCertificate);
     UA_CHECK_STATUS_ERROR(res, return res, sp->logger, UA_LOGCATEGORY_SECURITYPOLICY,
                           "Could not set up the SecureChannel context");
 
     /* Compute the certificate thumbprint */
     UA_ByteString remoteCertificateThumbprint =
         {20, channel->remoteCertificateThumbprint};
-    res = sp->makeCertThumbprint(sp, &channel->remoteCertificate,
+    res = sp->makeCertThumbprint(sp, remoteCertificate,
                                  &remoteCertificateThumbprint);
-    UA_CHECK_STATUS_ERROR(res, return res, sp->logger, UA_LOGCATEGORY_SECURITYPOLICY,
-                          "Could not create the certificate thumbprint");
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_ByteString_copy(remoteCertificate, &channel->remoteCertificate);
+    if(res != UA_STATUSCODE_GOOD) {
+        sp->deleteChannelContext(sp, channel->channelContext);
+        channel->channelContext = NULL;
+        return res;
+    }
 
     /* Set the SecurityPolicy and cache the URI-derived properties (the policy
      * is fixed for the channel's lifetime). */
@@ -83,6 +87,8 @@ UA_SecureChannel_setSecurityMode(UA_SecureChannel *channel,
         return UA_STATUSCODE_BADSECURITYMODEREJECTED;
     UA_SecurityPolicy *sp = channel->securityPolicy;
     if(!sp)
+        return UA_STATUSCODE_BADSECURITYMODEREJECTED;
+    if(UA_SecurityPolicy_isPqcIssue(sp) && securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT)
         return UA_STATUSCODE_BADSECURITYMODEREJECTED;
     UA_Boolean isNonePolicy = (sp->policyType == UA_SECURITYPOLICYTYPE_NONE);
     UA_Boolean isNoneMode = (securityMode == UA_MESSAGESECURITYMODE_NONE);
@@ -126,7 +132,12 @@ UA_SecureChannel_sendERR(UA_SecureChannel *channel, UA_TcpErrorMessage *error) {
     if(!UA_SecureChannel_isConnected(channel))
         return;
 
-    hideErrors(error);
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy)) {
+        error->error = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        error->reason = UA_STRING_NULL;
+    } else {
+        hideErrors(error);
+    }
 
     UA_TcpMessageHeader header;
     header.messageTypeAndChunkType = UA_MESSAGETYPE_ERR + UA_CHUNKTYPE_FINAL;
@@ -537,6 +548,9 @@ UA_MessageContext_begin(UA_MessageContext *mc, UA_SecureChannel *channel,
                         UA_UInt32 requestId, UA_MessageType messageType) {
     UA_CHECK(messageType == UA_MESSAGETYPE_MSG || messageType == UA_MESSAGETYPE_CLO,
              return UA_STATUSCODE_BADINTERNALERROR);
+    /* Issue-only builds have no protected application record path. */
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy))
+        return UA_STATUSCODE_BADNOTSUPPORTED;
 
     UA_ConnectionManager *cm = channel->connectionManager;
     if(!UA_SecureChannel_isConnected(channel))
@@ -709,6 +723,12 @@ unpackPayloadOPN(UA_SecureChannel *channel, UA_Chunk *chunk) {
     res = channel->processOPNHeader(channel->processOPNHeaderApplication,
                                     channel, &asymHeader);
     UA_CHECK_STATUS(res, goto error);
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy) &&
+       !((channel->state == UA_SECURECHANNELSTATE_ACK_SENT && secureChannelId == 0) ||
+         (channel->state == UA_SECURECHANNELSTATE_OPN_SENT && secureChannelId != 0))) {
+        res = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+        goto error;
+    }
 
     /* On the client side, take the SecureChannelId from the first response */
     if(secureChannelId != 0 && channel->securityToken.channelId == 0)
@@ -747,6 +767,8 @@ unpackPayloadOPN(UA_SecureChannel *channel, UA_Chunk *chunk) {
     res = UA_decodeBinaryInternal(&chunk->bytes, &offset, &sequenceHeader,
                                   &UA_TRANSPORT[UA_TRANSPORT_SEQUENCEHEADER], NULL);
     UA_CHECK_STATUS(res, return res);
+    if(UA_SecurityPolicy_isPqcIssue(sp) && sequenceHeader.sequenceNumber != 1)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
 
     /* Only the initial OPN establishes the receive sequence. Renewals remain
      * part of the existing channel's monotonically increasing sequence. */
@@ -775,6 +797,8 @@ static UA_StatusCode
 unpackPayloadMSG(UA_SecureChannel *channel, UA_Chunk *chunk,
                  UA_DateTime nowMonotonic) {
     UA_CHECK_MEM(channel->securityPolicy, return UA_STATUSCODE_BADINTERNALERROR);
+    if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy))
+        return UA_STATUSCODE_BADNOTSUPPORTED;
 
     UA_assert(chunk->bytes.length >= UA_SECURECHANNEL_MESSAGE_MIN_LENGTH);
     size_t offset = UA_SECURECHANNEL_MESSAGEHEADER_LENGTH; /* Skip the message header */

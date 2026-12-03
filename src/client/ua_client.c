@@ -691,7 +691,12 @@ processServiceResponse(UA_Client *client, UA_SecureChannel *channel,
         return UA_STATUSCODE_GOOD;
     case UA_MESSAGETYPE_OPN:
         UA_LOG_DEBUG_CHANNEL(client->config.logging, channel, "Process OPN message");
+        if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy) &&
+           requestId != client->requestId)
+            return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
         processOPNResponse(client, message);
+        if(UA_SecurityPolicy_isPqcIssue(channel->securityPolicy))
+            return client->connectStatus;
         return UA_STATUSCODE_GOOD;
     case UA_MESSAGETYPE_ERR:
         UA_LOG_DEBUG_CHANNEL(client->config.logging, channel, "Process ERR message");

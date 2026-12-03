@@ -199,7 +199,7 @@ set(UA_ENCRYPTION_PLUGINS "MBEDTLS" "OPENSSL" "LIBRESSL")
 set(UA_ENABLE_ENCRYPTION OFF CACHE STRING "Encryption support (LibreSSL EXPERIMENTAL)")
 SET_PROPERTY(CACHE UA_ENABLE_ENCRYPTION PROPERTY STRINGS "OFF" ${UA_ENCRYPTION_PLUGINS})
 option(UA_ENABLE_EXPERIMENTAL_PQC_KEM
-       "Build draft -02 KEM exchange helpers (OpenSSL 3.5+, no endpoint registration)" OFF)
+       "Build the opt-in draft -02 SecureChannel Issue policy (OpenSSL 3.5+)" OFF)
 option(UA_ENABLE_ENCRYPTION_OPENSSL "Deprecated: Enable encryption support (uses openssl)" OFF)
 mark_as_advanced(UA_ENABLE_ENCRYPTION_OPENSSL)
 option(UA_ENABLE_ENCRYPTION_MBEDTLS "Deprecated: Enable encryption support (uses mbedTLS)" OFF)
@@ -1263,9 +1263,14 @@ if(UA_ENABLE_ENCRYPTION_MBEDTLS OR UA_ENABLE_AMALGAMATION)
 endif()
 
 if(UA_ENABLE_EXPERIMENTAL_PQC_KEM)
+    list(INSERT plugin_headers 0 ${PROJECT_SOURCE_DIR}/plugins/include/open62541/plugin/securitypolicy_pqc.h)
     list(APPEND plugin_sources
          ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/pqc_kem.h
-         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/pqc_kem.c)
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/pqc_kem.c
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/pqc_policy.h
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/pqc_policy_identity.c
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/pqc_policy.c
+         ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl/pqc_config.c)
 endif()
 
 if(UA_ENABLE_ENCRYPTION_OPENSSL OR UA_ENABLE_ENCRYPTION_LIBRESSL OR UA_ENABLE_AMALGAMATION)
