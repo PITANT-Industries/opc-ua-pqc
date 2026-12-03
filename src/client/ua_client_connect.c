@@ -1932,6 +1932,33 @@ createSessionAsync(UA_Client *client) {
     return res;
 }
 
+UA_StatusCode
+verifyServerCertificateEku(const UA_ClientConfig *config,
+                           const UA_SecurityPolicy *securityPolicy,
+                           const UA_ByteString *certificate) {
+    if(!securityPolicy || securityPolicy->policyType == UA_SECURITYPOLICYTYPE_NONE)
+        return UA_STATUSCODE_GOOD;
+
+    UA_Boolean ekuRequired =
+        (securityPolicy->policyType == UA_SECURITYPOLICYTYPE_RSA);
+    UA_StatusCode res = UA_CertificateUtils_checkExtendedKeyUsage(
+        certificate, UA_CERTIFICATEEKU_SERVERAUTH, ekuRequired);
+    if(res == UA_STATUSCODE_GOOD)
+        return UA_STATUSCODE_GOOD;
+
+    /* Parsing errors are certificate errors, not rule violations. */
+    if(res != UA_STATUSCODE_BADCERTIFICATEUSENOTALLOWED)
+        return res;
+
+    if(config->certificateEkuRule <= UA_RULEHANDLING_WARN) {
+        UA_LOG_WARNING(config->logging, UA_LOGCATEGORY_SECURITYPOLICY,
+                       "The server certificate does not permit serverAuth");
+    }
+    if(config->certificateEkuRule == UA_RULEHANDLING_ABORT)
+        return res;
+    return UA_STATUSCODE_GOOD;
+}
+
 static UA_StatusCode
 initSecurityPolicy(UA_Client *client) {
     /* Find the SecurityPolicy. Use #None if the endpoint is not (yet)
@@ -1998,6 +2025,11 @@ initSecurityPolicy(UA_Client *client) {
                          "defined for the selected endpoint");
             return res;
         }
+
+        res = verifyServerCertificateEku(&client->config, sp,
+                                         &client->endpoint.serverCertificate);
+        if(res != UA_STATUSCODE_GOOD)
+            return res;
     }
 
     /* If the sender provides a chain of certificates then we shall extract the
@@ -2294,6 +2326,24 @@ __Client_networkCallback(UA_ConnectionManager *cm, uintptr_t connectionId,
         if(oldState == UA_SECURECHANNELSTATE_CONNECTING &&
            client->connectStatus == UA_STATUSCODE_GOOD)
             setConnectStatus(client, fallbackEndpointUrl(client));
+
+        /* The server accepted the TCP connection and closed it before the
+         * SecureChannel opened, without an ERR message. For example a server
+         * without a free SecureChannel or a TCP proxy without a backend.
+         * Reconnecting right away would loop as fast as the network allows.
+         * Report the failure and leave the next attempt to the application. A
+         * connection closed by the client itself is already in the CLOSING
+         * state and is not concerned. */
+        if((oldState == UA_SECURECHANNELSTATE_CONNECTED ||
+            oldState == UA_SECURECHANNELSTATE_HEL_SENT ||
+            oldState == UA_SECURECHANNELSTATE_ACK_RECEIVED ||
+            oldState == UA_SECURECHANNELSTATE_OPN_SENT) &&
+           client->connectStatus == UA_STATUSCODE_GOOD) {
+            UA_LOG_WARNING(client->config.logging, UA_LOGCATEGORY_CLIENT,
+                           "The connection was closed before the SecureChannel "
+                           "opened. No automatic reconnect.");
+            setConnectStatus(client, UA_STATUSCODE_BADCONNECTIONCLOSED);
+        }
 
         /* Try to reconnect. Duplicate the code instead of continue_connect to
          * pacify compiler warnings. */

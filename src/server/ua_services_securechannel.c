@@ -41,7 +41,7 @@ processOPN_AsymHeader(void *application, UA_SecureChannel *channel,
                UA_STATUSCODE_GOOD ||
            sp->compareCertificate(sp, channel->channelContext, &asymHeader->senderCertificate) !=
                UA_STATUSCODE_GOOD ||
-           validateCertificate(server, &sc->secureChannelPKI, channel, NULL,
+           validateCertificate(server, &sc->secureChannelPKI, sp, channel, NULL,
                                "RenewSecureChannel", NULL, asymHeader->senderCertificate) !=
                UA_STATUSCODE_GOOD)
             return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
@@ -95,7 +95,8 @@ processOPN_AsymHeader(void *application, UA_SecureChannel *channel,
      * This check follows in the CreateSession service. */
     if(asymHeader->senderCertificate.length > 0) {
         UA_StatusCode res =
-            validateCertificate(server, &sc->secureChannelPKI, channel, NULL,
+            validateCertificate(server, &sc->secureChannelPKI, securityPolicy,
+                                channel, NULL,
                                 "OpenSecureChannel", NULL, asymHeader->senderCertificate);
         if(res != UA_STATUSCODE_GOOD && UA_SecurityPolicy_isPqcIssue(securityPolicy))
             return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
