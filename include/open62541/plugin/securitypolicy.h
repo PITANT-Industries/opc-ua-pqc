@@ -209,6 +209,17 @@ struct UA_SecurityPolicy {
     UA_SecurityPolicyEncryptionAlgorithm symEncryptionAlgorithm;
     UA_SecurityPolicySignatureAlgorithm certSignatureAlgorithm;
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    /* Optional proof of the application's P-256 certificate key. This nonce
+     * is independent of the KEM exchange. Only configured clients remember
+     * the pre-opening discovery response. */
+    UA_StatusCode (*generatePqcSessionNonce)(const UA_SecurityPolicy *policy,
+                                           UA_ByteString *nonce);
+    UA_StatusCode (*verifyPqcSessionEndpoints)(const UA_SecurityPolicy *policy,
+                                              size_t endpointsSize,
+                                              const UA_EndpointDescription *endpoints);
+#endif
+
     /* Create a new channel context. The caller needs to call delete on the
      * received object to free allocated memory. Memory is only allocated if the
      * function succeeds so there is no need to manually free the memory pointed

@@ -63,6 +63,13 @@ UA_CertificateUtils_checkExtendedKeyUsage(const UA_ByteString *certificate,
                                           UA_CertificateEku requestedUsage,
                                           UA_Boolean ekuRequired);
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+static UA_INLINE UA_Boolean
+UA_SecurityPolicy_supportsPqcSessions(const UA_SecurityPolicy *policy) {
+    return UA_SecurityPolicy_isPqcIssue(policy) && policy->generatePqcSessionNonce;
+}
+#endif
+
 /* Forward-Declaration so the SecureChannel can point to a singly-linked list of
  * Sessions. This is only used in the server, not in the client. */
 struct UA_Session;
@@ -298,6 +305,17 @@ UA_SecureChannel_generateLocalKeys(UA_SecureChannel *channel);
 
 UA_StatusCode
 generateRemoteKeys(UA_SecureChannel *channel);
+
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+/* Part 4 Table 102 proof under the private PQ policy. Each signature uses
+ * the receiving application's authenticated leaf followed by its nonce. */
+UA_StatusCode
+UA_SecureChannel_signPqcSession(const UA_SecureChannel *channel,
+                                const UA_ByteString *nonce, UA_SignatureData *proof);
+UA_StatusCode
+UA_SecureChannel_verifyPqcSession(const UA_SecureChannel *channel,
+                                  const UA_ByteString *nonce, const UA_SignatureData *proof);
+#endif
 
 /* OPC UA Part 6 v1.05.07 (secureChannelEnhancements): build the
  * channel-bound CreateSession ServerSignature data

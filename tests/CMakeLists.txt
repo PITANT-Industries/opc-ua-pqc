@@ -579,6 +579,7 @@ if(UA_ENABLE_EXPERIMENTAL_PQC_KEM)
         PQC_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/pqc-vectors/")
     ua_add_test(pqc-live/check_pqc_trust.c)
     target_include_directories(check_pqc_trust PRIVATE ${PROJECT_SOURCE_DIR}/plugins/crypto/openssl)
+    ua_add_test(pqc-live/check_pqc_session.c)
 endif()
 
 if(UA_ENABLE_ENCRYPTION_OPENSSL OR

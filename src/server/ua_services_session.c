@@ -19,6 +19,13 @@
 #include "ua_server_internal.h"
 #include "ua_services.h"
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+const UA_UserTokenPolicy UA_PqcSession_anonymousPolicy = {
+    .policyId = UA_STRING_STATIC("pqc-session-anonymous"),
+    .tokenType = UA_USERTOKENTYPE_ANONYMOUS
+};
+#endif
+
 void
 notifySession(UA_Server *server, UA_Session *session,
               UA_ApplicationNotificationType type) {
@@ -244,6 +251,10 @@ signCreateSessionResponse(UA_Server *server, UA_SecureChannel *channel,
     const UA_SecurityPolicy *sp = channel->securityPolicy;
     void *cc = channel->channelContext;
     UA_SignatureData *signatureData = &response->serverSignature;
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp))
+        return UA_SecureChannel_signPqcSession(channel, &request->clientNonce, signatureData);
+#endif
 
     /* Prepare the signature */
     const UA_SecurityPolicySignatureAlgorithm *signAlg = &sp->asymSignatureAlgorithm;
@@ -503,6 +514,20 @@ Service_CreateSession(UA_Server *server, UA_SecureChannel *channel,
     UA_SecurityPolicy *sp = channel->securityPolicy;
     UA_ResponseHeader *rh = &response->responseHeader;
     UA_assert(sp != NULL);
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp)) {
+        if(!UA_SecurityPolicy_supportsPqcSessions(sp)) {
+            rh->serviceResult = UA_STATUSCODE_BADNOTSUPPORTED;
+            return;
+        }
+        UA_ApplicationType role = request->clientDescription.applicationType;
+        if((role != UA_APPLICATIONTYPE_CLIENT && role != UA_APPLICATIONTYPE_CLIENTANDSERVER) ||
+           !UA_ByteString_equal(&request->clientCertificate, &channel->remoteCertificate)) {
+            rh->serviceResult = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+            return;
+        }
+    }
+#endif
 
     /* Part 4: In many cases, the Certificates used to establish the
      * SecureChannel will be the ApplicationInstanceCertificates. However, some
@@ -644,7 +669,11 @@ Service_CreateSession(UA_Server *server, UA_SecureChannel *channel,
         else
             sessionSp = sp;
     }
-    if(sessionSp) {
+    if(UA_SecurityPolicy_isPqcIssue(sessionSp)) {
+        /* Session proofs use the authenticated channel binding. A second
+         * KEM exchange context is unnecessary for an anonymous user. */
+        newSession->sessionSp = sessionSp;
+    } else if(sessionSp) {
         rh->serviceResult =
             createCheckSessionAuthSecurityPolicyContext(server, newSession,
                                                         sessionSp, "CreateSession",
@@ -796,6 +825,22 @@ selectTokenPolicy(UA_Server *server, UA_SecureChannel *channel,
                   UA_Session *session, const UA_ExtensionObject *identityToken,
                   const UA_EndpointDescription *ed,
                   UA_SecurityPolicy **tokenSp) {
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_supportsPqcSessions(channel->securityPolicy)) {
+        if(identityToken->encoding != UA_EXTENSIONOBJECT_ENCODED_NOBODY) {
+            if(identityToken->encoding < UA_EXTENSIONOBJECT_DECODED ||
+               identityToken->content.decoded.type != &UA_TYPES[UA_TYPES_ANONYMOUSIDENTITYTOKEN] ||
+               !identityToken->content.decoded.data)
+                return NULL;
+            const UA_AnonymousIdentityToken *anon =
+                (const UA_AnonymousIdentityToken *)identityToken->content.decoded.data;
+            if(!UA_String_equal(&anon->policyId, &UA_PqcSession_anonymousPolicy.policyId))
+                return NULL;
+        }
+        *tokenSp = channel->securityPolicy;
+        return &UA_PqcSession_anonymousPolicy;
+    }
+#endif
     /* If no UserTokenPolicies are configured in the endpoint, then use
      * those configured in the AccessControl plugin. */
     size_t identPoliciesSize = ed->userIdentityTokensSize;
@@ -1132,7 +1177,9 @@ Service_ActivateSession(UA_Server *server, UA_SecureChannel *channel,
      * SecureChannel is not same as the one associated with the
      * CreateSession request. Subsequent calls to ActivateSession may be
      * associated with different SecureChannels. */
-    if(!session->activated && session->channel != channel) {
+    UA_Boolean pqcSession = UA_SecurityPolicy_isPqcIssue(channel->securityPolicy) ||
+        UA_SecurityPolicy_isPqcIssue(session->sessionSp);
+    if((pqcSession || !session->activated) && session->channel != channel) {
         UA_LOG_ERROR_CHANNEL(server->config.logging, channel,
                              "ActivateSession: The Session has to be initially "
                              "activated on the SecureChannel that created it");
@@ -1154,6 +1201,12 @@ Service_ActivateSession(UA_Server *server, UA_SecureChannel *channel,
     if(channel->securityMode == UA_MESSAGESECURITYMODE_SIGN ||
        channel->securityMode == UA_MESSAGESECURITYMODE_SIGNANDENCRYPT) {
         const UA_SecurityPolicy *csp = channel->securityPolicy;
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+        if(UA_SecurityPolicy_isPqcIssue(csp)) {
+            rh->serviceResult = UA_SecureChannel_verifyPqcSession(channel, &session->serverNonce,
+                                                                 &req->clientSignature);
+        } else
+#endif
         if(UA_SecurityPolicy_isEnhancedSecurity(csp)) {
             /* Channel-bound v1.05.07 ClientSignature (see the cert-role table at
              * UA_SecureChannel_buildActivateSessionSignatureData). clientNonce is

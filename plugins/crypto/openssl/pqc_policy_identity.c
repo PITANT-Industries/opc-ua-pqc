@@ -1,7 +1,9 @@
 /* SPDX-License-Identifier: MPL-2.0 */
 #include "pqc_policy.h"
+#include "securitypolicy_common.h"
 #include <openssl/core_names.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/x509v3.h>
 #include <limits.h>
 #include <string.h>
@@ -217,12 +219,80 @@ UA_PqcPolicy_loadIdentities(UA_PqcPolicyContext *ctx, const UA_PqcApplicationBin
     return UA_ByteString_copy(&peer->certificate, &ctx->peerDer);
 }
 
+static UA_StatusCode
+pqcSessionNonce(const UA_SecurityPolicy *policy, UA_ByteString *nonce) {
+    if(!nonce || !nonce->data || nonce->length != 32)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    return RAND_bytes(nonce->data, 32) == 1 ?
+        UA_STATUSCODE_GOOD : UA_STATUSCODE_BADINTERNALERROR;
+}
+
+static size_t
+pqcSessionSignatureSize(const UA_SecurityPolicy *policy, const void *channelContext) {
+    return 64; /* Two fixed-width P-256 values, r then s */
+}
+
+static UA_StatusCode
+pqcSignSession(const UA_SecurityPolicy *policy, void *channelContext,
+               const UA_ByteString *message, UA_ByteString *signature) {
+    const UA_PqcPolicyContext *ctx = (const UA_PqcPolicyContext *)policy->policyContext;
+    if(!ctx->localSessionKey || !UA_PqcPolicy_validNow(ctx))
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    if(!message || !message->data || !signature || !signature->data ||
+       signature->length != 64)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+    return UA_Openssl_ECDSA_SHA256_Sign(message, ctx->localSessionKey, signature);
+}
+
+static UA_StatusCode
+pqcVerifySession(const UA_SecurityPolicy *policy, void *channelContext,
+                 const UA_ByteString *message, const UA_ByteString *signature) {
+    const UA_PqcPolicyContext *ctx = (const UA_PqcPolicyContext *)policy->policyContext;
+    if(!UA_PqcPolicy_validNow(ctx) || !UA_PqcPolicy_verifyTrust(ctx))
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    if(!message || !message->data || !signature || !signature->data ||
+       signature->length != 64)
+        return UA_STATUSCODE_BADAPPLICATIONSIGNATUREINVALID;
+    return UA_Openssl_ECDSA_SHA256_Verify(message, ctx->peerLeaf, signature);
+}
+
+UA_StatusCode
+UA_PqcPolicy_enableSessions(UA_SecurityPolicy *policy, const UA_ByteString *localCertificateKey) {
+    UA_PqcPolicyContext *ctx = (UA_PqcPolicyContext *)policy->policyContext;
+    if(!localCertificateKey || ctx->localSessionKey)
+        return UA_STATUSCODE_BADINVALIDARGUMENT;
+
+    EVP_PKEY *key = pqcReadSigner(localCertificateKey);
+    EVP_PKEY_CTX *check = key && EVP_PKEY_is_a(key, "EC") ?
+        EVP_PKEY_CTX_new_from_pkey(NULL, key, NULL) : NULL;
+    int valid = check && EVP_PKEY_private_check(check) == 1 &&
+        EVP_PKEY_pairwise_check(check) == 1 &&
+        X509_check_private_key(ctx->localLeaf, key) == 1;
+    EVP_PKEY_CTX_free(check);
+    if(!valid) {
+        EVP_PKEY_free(key);
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    }
+
+    ctx->localSessionKey = key;
+    policy->certSignatureAlgorithm.uri = UA_STRING(UA_PQC_SESSION_SIGNATURE_URI);
+    policy->certSignatureAlgorithm.sign = pqcSignSession;
+    policy->certSignatureAlgorithm.verify = pqcVerifySession;
+    policy->certSignatureAlgorithm.getLocalSignatureSize = pqcSessionSignatureSize;
+    policy->certSignatureAlgorithm.getRemoteSignatureSize = pqcSessionSignatureSize;
+    policy->generatePqcSessionNonce = pqcSessionNonce;
+    return UA_STATUSCODE_GOOD;
+}
+
 void
 UA_PqcPolicy_clearIdentities(UA_PqcPolicyContext *ctx) {
     X509_free(ctx->localLeaf);
     X509_free(ctx->peerLeaf);
     EVP_PKEY_free(ctx->localSigner);
     EVP_PKEY_free(ctx->peerVerifier);
+    EVP_PKEY_free(ctx->localSessionKey);
+    UA_Array_delete(ctx->discoveredEndpoints, ctx->discoveredEndpointsSize,
+                    &UA_TYPES[UA_TYPES_ENDPOINTDESCRIPTION]);
     X509_STORE_free(ctx->trust);
     sk_X509_pop_free(ctx->issuers, X509_free);
     UA_ByteString_clear(&ctx->peerDer);

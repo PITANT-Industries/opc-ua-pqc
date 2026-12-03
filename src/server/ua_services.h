@@ -86,6 +86,10 @@ void
 Service_CloseSecureChannel(UA_Server *server, UA_SecureChannel *channel);
 
 /** Session Service Set **/
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+extern const UA_UserTokenPolicy UA_PqcSession_anonymousPolicy;
+#endif
+
 void
 Service_CreateSession(UA_Server *server, UA_SecureChannel *channel,
                       const UA_CreateSessionRequest *request,

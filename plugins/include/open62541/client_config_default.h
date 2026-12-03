@@ -29,6 +29,22 @@ UA_ClientConfig_setPqcIssueEndpoint(UA_ClientConfig *config, const UA_String *en
                                     const UA_ByteString *localSigningPrivateKey,
                                     const UA_PqcApplicationBinding *peer,
                                     const UA_TrustListDataType *peerTrustList);
+
+/* Opt in to Sessions on a disconnected client. Use a separate discovery-only
+ * client to obtain GetEndpoints for the approved URL. Pass the complete
+ * returned list, which is copied for the CreateSession comparison. Discovery
+ * cannot replace a pin. Supply the unencrypted DER or PEM private key
+ * matching local->certificate. Use an anonymous user and UA_Client_connect. */
+UA_StatusCode UA_EXPORT
+UA_ClientConfig_setPqcSessionEndpoint(UA_ClientConfig *config,
+                                      const UA_String *endpointUrl,
+                                      size_t advertisedEndpointsSize,
+                                      const UA_EndpointDescription *advertisedEndpoints,
+                                      const UA_PqcApplicationBinding *local,
+                                      const UA_ByteString *localSigningPrivateKey,
+                                      const UA_ByteString *localCertificatePrivateKey,
+                                      const UA_PqcApplicationBinding *peer,
+                                      const UA_TrustListDataType *peerTrustList);
 #endif
 
 #ifdef UA_ENABLE_ENCRYPTION

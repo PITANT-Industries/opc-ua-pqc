@@ -530,7 +530,21 @@ setCurrentEndpointsArray(UA_Server *server, const UA_String endpointUrl,
             /* Set the User Identity Token list from the AccessControl plugin.
              * This also selects an appropriate SecurityPolicy for the
              * AuthenticationToken. */
-            retval |= updateEndpointUserIdentityToken(server, sp->policyType, ed);
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+            if(UA_SecurityPolicy_supportsPqcSessions(sp)) {
+                UA_Array_delete(ed->userIdentityTokens, ed->userIdentityTokensSize,
+                                &UA_TYPES[UA_TYPES_USERTOKENPOLICY]);
+                ed->userIdentityTokens = NULL;
+                ed->userIdentityTokensSize = 0;
+                retval |= UA_Array_appendCopy((void**)&ed->userIdentityTokens,
+                                              &ed->userIdentityTokensSize,
+                                              &UA_PqcSession_anonymousPolicy,
+                                              &UA_TYPES[UA_TYPES_USERTOKENPOLICY]);
+            } else
+#endif
+            {
+                retval |= updateEndpointUserIdentityToken(server, sp->policyType, ed);
+            }
 
             /* OPC UA Part 4 §5.4.2:
              *

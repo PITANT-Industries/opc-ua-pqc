@@ -259,6 +259,10 @@ signClientSignature(UA_Client *client, UA_ActivateSessionRequest *request) {
     void *cc = channel->channelContext;
 
     UA_SignatureData *sd = &request->clientSignature;
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp))
+        return UA_SecureChannel_signPqcSession(channel, &client->serverSessionNonce, sd);
+#endif
     const UA_SecurityPolicySignatureAlgorithm *signAlg = &sp->asymSignatureAlgorithm;
 
     /* OPC UA Part 4 v1.05.07: for SecurityPolicies with
@@ -429,6 +433,11 @@ checkCreateSessionSignature(UA_Client *client, const UA_SecureChannel *channel,
 
     const UA_SecurityPolicy *sp = channel->securityPolicy;
     const UA_ByteString *lc = &sp->localCertificate;
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp))
+        return UA_SecureChannel_verifyPqcSession(channel, &client->clientSessionNonce,
+                                                &response->serverSignature);
+#endif
 
     UA_ByteString dataToVerify = UA_BYTESTRING_NULL;
     UA_StatusCode retval;
@@ -1061,6 +1070,11 @@ responseActivateSession(UA_Client *client, void *userdata,
         /* Activating the Session failed */
         cleanupSession(client);
 
+        if(UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy)) {
+            setConnectStatus(client, ar->responseHeader.serviceResult);
+            return;
+        }
+
         /* Configuration option to not create a new Session */
         if(client->config.noNewSession) {
             UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
@@ -1092,10 +1106,11 @@ responseActivateSession(UA_Client *client, void *userdata,
     /* Check the (session) nonce length. The session nonce is the application
      * nonce (>= 32 bytes), independent of the SecurityPolicy's SecureChannel
      * nonce length (e.g. the 64-byte ECC ephemeral key). */
-    if(ar->serverNonce.length < 32) {
+    if(ar->serverNonce.length < 32 ||
+       (UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy) &&
+        ar->serverNonce.length > 128)) {
         UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
-                     "Session cannot be activated with a nonce "
-                     "that is too short");
+                     "Session cannot be activated with an invalid nonce length");
         setConnectStatus(client, UA_STATUSCODE_BADSECURITYCHECKSFAILED);
         return;
     }
@@ -1773,10 +1788,23 @@ createSessionCallback(UA_Client *client, void *userdata,
             goto cleanup;
         }
 
-        /* Verify the client signature */
+        /* Verify the server's proof before creating our own. */
         res = checkCreateSessionSignature(client, &client->channel, csr);
         if(res != UA_STATUSCODE_GOOD)
             goto cleanup;
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+        const UA_SecurityPolicy *sp = client->channel.securityPolicy;
+        if(UA_SecurityPolicy_isPqcIssue(sp)) {
+            if(!sp->verifyPqcSessionEndpoints) {
+                res = UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
+                goto cleanup;
+            }
+            res = sp->verifyPqcSessionEndpoints(sp, csr->serverEndpointsSize,
+                                                csr->serverEndpoints);
+            if(res != UA_STATUSCODE_GOOD)
+                goto cleanup;
+        }
+#endif
     }
 
     /* Copy the SessionId */
@@ -1786,10 +1814,11 @@ createSessionCallback(UA_Client *client, void *userdata,
     /* Check the (session) nonce length. The session nonce is the application
      * nonce (>= 32 bytes), independent of the SecurityPolicy's SecureChannel
      * nonce length (e.g. the 64-byte ECC ephemeral key). */
-    if(csr->serverNonce.length < 32) {
+    if(csr->serverNonce.length < 32 ||
+       (UA_SecurityPolicy_isPqcIssue(client->channel.securityPolicy) &&
+        csr->serverNonce.length > 128)) {
         UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
-                     "Session cannot be created with a nonce "
-                     "that is too short");
+                     "Session cannot be created with an invalid nonce length");
         res = UA_STATUSCODE_BADSECURITYCHECKSFAILED;
         goto cleanup;
     }
@@ -1879,11 +1908,18 @@ createSessionAsync(UA_Client *client) {
             if(res != UA_STATUSCODE_GOOD)
                 return res;
         }
-        /* Ensure data[0] is not the 'e' of the "eph" ECC ephemeral-key
-         * trigger, so generateNonce produces plain random data. */
-        client->clientSessionNonce.data[0] = 0;
-        res = sp->generateNonce(sp, client->channel.channelContext,
-                                &client->clientSessionNonce);
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+        if(UA_SecurityPolicy_isPqcIssue(sp)) {
+            if(!UA_SecurityPolicy_supportsPqcSessions(sp))
+                return UA_STATUSCODE_BADNOTSUPPORTED;
+            res = sp->generatePqcSessionNonce(sp, &client->clientSessionNonce);
+        } else
+#endif
+        {
+            /* Avoid the "eph" ECC ephemeral-key trigger. */
+            client->clientSessionNonce.data[0] = 0;
+            res = sp->generateNonce(sp, client->channel.channelContext, &client->clientSessionNonce);
+        }
         if(res != UA_STATUSCODE_GOOD) {
             UA_LOG_ERROR(client->config.logging, UA_LOGCATEGORY_CLIENT,
                          "CreateSession could not create the client nonce");
@@ -1969,8 +2005,8 @@ initSecurityPolicy(UA_Client *client) {
     UA_SecurityPolicy *sp = getSecurityPolicy(client, secPolicyUri);
 
 #ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
-    /* Require a provisioned destination. Discovery cannot authorize the new
-     * policy or key. */
+    /* Require a provisioned destination. Only an explicitly configured
+     * certificate-key proof and discovery snapshot enable Sessions. */
     UA_ClientConfig *cc = &client->config;
     static const UA_String pqcUri = UA_STRING_STATIC(UA_PQC_ISSUE_POLICY_URI);
     UA_Boolean requirePqc = UA_String_equal(&cc->securityPolicyUri, &pqcUri);
@@ -1978,12 +2014,15 @@ initSecurityPolicy(UA_Client *client) {
         static const UA_String transport =
             UA_STRING_STATIC("http://opcfoundation.org/UA-Profile/Transport/uatcp-uasc-uabinary");
         const UA_EndpointDescription *ep = &client->endpoint;
-        if(!requirePqc || !UA_SecurityPolicy_isPqcIssue(sp) || !cc->noSession ||
+        const UA_Boolean pqcSessions = UA_SecurityPolicy_supportsPqcSessions(sp);
+        if(!requirePqc || !UA_SecurityPolicy_isPqcIssue(sp) ||
+           (!cc->noSession && (!pqcSessions || !sp->verifyPqcSessionEndpoints)) ||
            cc->securityMode != UA_MESSAGESECURITYMODE_SIGNANDENCRYPT ||
            ep->securityMode != cc->securityMode || !ep->endpointUrl.length ||
            !UA_String_equal(&ep->endpointUrl, &cc->endpointUrl) ||
            !UA_String_equal(&ep->transportProfileUri, &transport) ||
-           ep->server.applicationType != UA_APPLICATIONTYPE_SERVER ||
+           (ep->server.applicationType != UA_APPLICATIONTYPE_SERVER &&
+            !(pqcSessions && ep->server.applicationType == UA_APPLICATIONTYPE_CLIENTANDSERVER)) ||
            !UA_String_equal(&ep->securityPolicyUri, &cc->endpoint.securityPolicyUri) ||
            !cc->applicationUri.length || !UA_String_equal(&cc->applicationUri, &ep->server.applicationUri))
             return UA_STATUSCODE_BADSECURITYPOLICYREJECTED;
@@ -1992,8 +2031,8 @@ initSecurityPolicy(UA_Client *client) {
            UA_CertificateUtils_verifyApplicationUri(
                &sp->localCertificate, &cc->clientDescription.applicationUri) != UA_STATUSCODE_GOOD)
             return UA_STATUSCODE_BADCERTIFICATEURIINVALID;
-        /* The supplied endpoint is authoritative. Discovery cannot replace
-         * the configured endpoint. */
+        /* The provisioned endpoint is authoritative. The Session variant
+         * checks its GetEndpoints snapshot against that endpoint. */
         UA_String_clear(&client->discoveryUrl);
         UA_StatusCode urlStatus = UA_String_copy(&ep->endpointUrl, &client->discoveryUrl);
         if(urlStatus != UA_STATUSCODE_GOOD)

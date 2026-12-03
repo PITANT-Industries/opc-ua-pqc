@@ -10,6 +10,9 @@ _UA_BEGIN_DECLS
 #define UA_PQC_ISSUE_POLICY_URI \
     "urn:open62541-pqc:SecurityPolicy#ML-KEM-768-ML-DSA-65-AES-256-GCM-Rollover-v2"
 
+#define UA_PQC_SESSION_SIGNATURE_URI \
+    "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"
+
 /* One provisioned relationship. A binding contains a P-256 DER leaf and
  * the separately provisioned, raw ML-DSA-65 public key. hostname is the
  * expected DNS name or IP literal for a SERVER binding. */

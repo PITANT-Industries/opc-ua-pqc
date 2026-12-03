@@ -424,6 +424,66 @@ UA_SecureChannel_buildUserTokenSignatureData(
                                           clientNonce, out);
 }
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+static UA_StatusCode
+pqcSessionTranscript(const UA_ByteString *certificate, const UA_ByteString *nonce,
+                     UA_ByteString *transcript) {
+    if(!certificate->data || !certificate->length ||
+       !nonce->data || nonce->length < 32 || nonce->length > 128 ||
+       certificate->length > SIZE_MAX - nonce->length)
+        return UA_STATUSCODE_BADSECURITYCHECKSFAILED;
+    UA_StatusCode res = UA_ByteString_allocBuffer(transcript, certificate->length + nonce->length);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    memcpy(transcript->data, certificate->data, certificate->length);
+    memcpy(transcript->data + certificate->length, nonce->data, nonce->length);
+    return UA_STATUSCODE_GOOD;
+}
+
+UA_StatusCode
+UA_SecureChannel_signPqcSession(const UA_SecureChannel *channel,
+                                const UA_ByteString *nonce, UA_SignatureData *proof) {
+    const UA_SecurityPolicy *sp = channel->securityPolicy;
+    if(!UA_SecurityPolicy_supportsPqcSessions(sp))
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+    const UA_SecurityPolicySignatureAlgorithm *alg = &sp->certSignatureAlgorithm;
+    UA_ByteString transcript = UA_BYTESTRING_NULL;
+    UA_ByteString leaf = getLeafCertificate(channel->remoteCertificate);
+    UA_StatusCode res = pqcSessionTranscript(&leaf, nonce, &transcript);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_String_copy(&alg->uri, &proof->algorithm);
+    if(res == UA_STATUSCODE_GOOD)
+        res = UA_ByteString_allocBuffer(&proof->signature,
+                                       alg->getLocalSignatureSize(sp, channel->channelContext));
+    if(res == UA_STATUSCODE_GOOD)
+        res = alg->sign(sp, channel->channelContext, &transcript, &proof->signature);
+    UA_ByteString_clear(&transcript);
+    if(res != UA_STATUSCODE_GOOD)
+        UA_SignatureData_clear(proof);
+    return res;
+}
+
+UA_StatusCode
+UA_SecureChannel_verifyPqcSession(const UA_SecureChannel *channel,
+                                  const UA_ByteString *nonce, const UA_SignatureData *proof) {
+    const UA_SecurityPolicy *sp = channel->securityPolicy;
+    if(!UA_SecurityPolicy_supportsPqcSessions(sp))
+        return UA_STATUSCODE_BADNOTSUPPORTED;
+    const UA_SecurityPolicySignatureAlgorithm *alg = &sp->certSignatureAlgorithm;
+    if(!UA_String_equal(&proof->algorithm, &alg->uri) ||
+       proof->signature.length != alg->getRemoteSignatureSize(sp, channel->channelContext))
+        return UA_STATUSCODE_BADAPPLICATIONSIGNATUREINVALID;
+
+    UA_ByteString transcript = UA_BYTESTRING_NULL;
+    UA_StatusCode res = pqcSessionTranscript(&sp->localCertificate, nonce, &transcript);
+    if(res != UA_STATUSCODE_GOOD)
+        return res;
+    res = alg->verify(sp, channel->channelContext, &transcript, &proof->signature);
+    UA_ByteString_clear(&transcript);
+    return res == UA_STATUSCODE_GOOD ? res : UA_STATUSCODE_BADAPPLICATIONSIGNATUREINVALID;
+}
+#endif
+
 /***************************/
 /* Send Asymmetric Message */
 /***************************/

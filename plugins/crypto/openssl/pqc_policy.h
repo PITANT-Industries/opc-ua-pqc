@@ -46,6 +46,9 @@ typedef struct {
     UA_DateTime validFrom, validUntil; /* Intersection of the two bindings */
     X509 *localLeaf, *peerLeaf;
     EVP_PKEY *localSigner, *peerVerifier;
+    EVP_PKEY *localSessionKey;
+    UA_EndpointDescription *discoveredEndpoints;
+    size_t discoveredEndpointsSize;
     X509_STORE *trust;
     STACK_OF(X509) *issuers;
     UA_ByteString peerDer;
@@ -56,6 +59,8 @@ UA_StatusCode
 UA_PqcPolicy_loadIdentities(UA_PqcPolicyContext *ctx, const UA_PqcApplicationBinding *local,
                             const UA_ByteString *key, const UA_PqcApplicationBinding *peer,
                             const UA_TrustListDataType *trust);
+UA_StatusCode
+UA_PqcPolicy_enableSessions(UA_SecurityPolicy *policy, const UA_ByteString *localCertificateKey);
 void UA_PqcPolicy_clearIdentities(UA_PqcPolicyContext *ctx);
 UA_Boolean UA_PqcPolicy_validNow(const UA_PqcPolicyContext *ctx);
 UA_Boolean UA_PqcPolicy_verifyTrust(const UA_PqcPolicyContext *ctx);

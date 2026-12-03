@@ -29,6 +29,18 @@ UA_ServerConfig_addPqcIssueEndpoint(UA_ServerConfig *config,
                                     const UA_ByteString *localSigningPrivateKey,
                                     const UA_PqcApplicationBinding *peer,
                                     const UA_TrustListDataType *peerTrustList);
+
+/* Explicitly enable anonymous-user Sessions for the already provisioned
+ * peer application. The additional unencrypted DER or PEM P-256 private key
+ * must match local->certificate. Configure Anonymous in accessControl
+ * before registering the endpoint. */
+UA_StatusCode UA_EXPORT
+UA_ServerConfig_addPqcSessionEndpoint(UA_ServerConfig *config,
+                                      const UA_PqcApplicationBinding *local,
+                                      const UA_ByteString *localSigningPrivateKey,
+                                      const UA_ByteString *localCertificatePrivateKey,
+                                      const UA_PqcApplicationBinding *peer,
+                                      const UA_TrustListDataType *peerTrustList);
 #endif
 
 /**********************/

@@ -12,6 +12,7 @@
 typedef struct {
     UA_PqcApplicationBinding binding;
     UA_ByteString signingPrivateKey;
+    UA_ByteString certificatePrivateKey;
 } Identity;
 
 static void
@@ -23,9 +24,9 @@ addExtension(X509 *cert, int nid, const char *contents) {
 }
 
 /* Fresh self-signed end-entity P-256 leaves, each with exactly one role.
- * The classical private key is discarded after signing the test certificate. */
+ * Keep the certificate private key only for tests exercising a Session proof. */
 static UA_ByteString
-makeLeaf(UA_Boolean isServer) {
+makeLeafWithKey(UA_Boolean isServer, UA_ByteString *keyDer) {
     static long serial = 0;
     serial++;
     EVP_PKEY *ec = EVP_PKEY_Q_keygen(NULL, NULL, "EC", "prime256v1");
@@ -56,13 +57,28 @@ makeLeaf(UA_Boolean isServer) {
     GOOD(UA_ByteString_allocBuffer(&der, (size_t)size));
     unsigned char *out = der.data;
     ck_assert_int_eq(i2d_X509(cert, &out), size);
+    if(keyDer) {
+        PKCS8_PRIV_KEY_INFO *p8 = EVP_PKEY2PKCS8(ec);
+        ck_assert_ptr_nonnull(p8);
+        int keySize = i2d_PKCS8_PRIV_KEY_INFO(p8, NULL);
+        ck_assert_int_gt(keySize, 0);
+        GOOD(UA_ByteString_allocBuffer(keyDer, (size_t)keySize));
+        out = keyDer->data;
+        ck_assert_int_eq(i2d_PKCS8_PRIV_KEY_INFO(p8, &out), keySize);
+        PKCS8_PRIV_KEY_INFO_free(p8);
+    }
     X509_free(cert);
     EVP_PKEY_free(ec);
     return der;
 }
 
+static inline UA_ByteString
+makeLeaf(UA_Boolean isServer) {
+    return makeLeafWithKey(isServer, NULL);
+}
+
 static Identity
-makeIdentity(UA_ApplicationType role) {
+makeIdentityWithKey(UA_ApplicationType role, UA_Boolean retainCertificateKey) {
     Identity id;
     memset(&id, 0, sizeof(id));
     id.binding.role = role;
@@ -72,7 +88,8 @@ makeIdentity(UA_ApplicationType role) {
     id.binding.hostname = isServer ? UA_STRING("localhost") : UA_STRING_NULL;
     id.binding.validFrom = UA_DateTime_now() - UA_DATETIME_SEC;
     id.binding.validUntil = id.binding.validFrom + 3600 * UA_DATETIME_SEC;
-    id.binding.certificate = makeLeaf(isServer);
+    id.binding.certificate = makeLeafWithKey(isServer,
+        retainCertificateKey ? &id.certificatePrivateKey : NULL);
     EVP_PKEY *pair = EVP_PKEY_Q_keygen(NULL, NULL, "ML-DSA-65");
     ck_assert_ptr_nonnull(pair);
     GOOD(UA_ByteString_allocBuffer(&id.binding.signingPublicKey, 1952));
@@ -91,8 +108,16 @@ makeIdentity(UA_ApplicationType role) {
     return id;
 }
 
+static inline Identity
+makeIdentity(UA_ApplicationType role) {
+    return makeIdentityWithKey(role, false);
+}
+
 static void
 clearIdentity(Identity *id) {
+    if(id->certificatePrivateKey.length > 0)
+        OPENSSL_cleanse(id->certificatePrivateKey.data, id->certificatePrivateKey.length);
+    UA_ByteString_clear(&id->certificatePrivateKey);
     OPENSSL_cleanse(id->signingPrivateKey.data, id->signingPrivateKey.length);
     UA_ByteString_clear(&id->signingPrivateKey);
     UA_ByteString_clear(&id->binding.signingPublicKey);

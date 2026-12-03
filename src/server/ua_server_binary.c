@@ -117,7 +117,7 @@ deleteServerSecureChannel(UA_BinaryProtocolManager *bpm,
      * channel. Non-activated sessions are deleted (Part 4, §5.6.3). */
     while(channel->sessions) {
         UA_Session *session = channel->sessions;
-        if(!session->activated)
+        if(!session->activated || UA_SecurityPolicy_isPqcIssue(channel->securityPolicy))
             UA_Session_remove(server, session, UA_SHUTDOWNREASON_PURGE);
         else
             UA_Session_detachFromSecureChannel(server, session);

@@ -150,6 +150,14 @@ UA_Session_generateNonce(UA_Session *session) {
             return res;
     }
 
+#ifdef UA_ENABLE_EXPERIMENTAL_PQC_KEM
+    if(UA_SecurityPolicy_isPqcIssue(sp)) {
+        if(!UA_SecurityPolicy_supportsPqcSessions(sp))
+            return UA_STATUSCODE_BADNOTSUPPORTED;
+        return sp->generatePqcSessionNonce(sp, &session->serverNonce);
+    }
+#endif
+
     /* Generate plain random data. Ensure data[0] is not the 'e' of the "eph"
      * trigger that some ECC policies use to produce an ephemeral key. */
     session->serverNonce.data[0] = 0;
