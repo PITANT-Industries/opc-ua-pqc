@@ -2,13 +2,15 @@
 
 PITANT Industries is developing an experimental C client and server for native post-quantum OPC UA communication over `opc.tcp`. The fork starts from open62541 v1.5.10 and includes later upstream 1.5 maintenance fixes.
 
+**For research and evaluation only.** Production readiness is pending independent review and further interoperability and device testing. [Download v0.1.0-experimental](https://github.com/PITANT-Industries/opc-ua-pqc/releases/tag/v0.1.0-experimental)
+
 In the end-to-end demo, a client discovers the server, selects the provisioned experimental policy, activates an authenticated application Session and reads the typed `ServerStatus.State` value. The peers renew their SecureChannel token and the same Session reads `Running` again. The same runner checks the classical endpoint and rejection of an untrusted client certificate.
 
 [Run the client and server demo](tests/pqc-live/demo/README.md) · [Configure application credentials](doc/pqc-session.md) · [Wire and trust decisions](doc/pqc-profile-02.md) · [Engineering roadmap](doc/pqc-project.md) · [Release validation](doc/pqc-release.md)
 
 ## Contribute to OPC UA PQC
 
-Start with the loopback demo. Improvements to build instructions, portability, test fixtures and interoperability are welcome. Use the issue forms for project bugs and proposals, and report vulnerabilities privately. [Contribution guide](CONTRIBUTING.md) · [Project issues](https://github.com/PITANT-Industries/opc-ua-pqc/issues) · [Security policy](SECURITY.md)
+Start with the loopback demo. Independent reviews of the protocol and implementation are welcome, along with improvements to build instructions, portability, test fixtures and interoperability. Use the issue forms for project bugs and proposals, and report vulnerabilities privately. [Public review invitation](https://github.com/PITANT-Industries/opc-ua-pqc/issues/7) · [Contribution guide](CONTRIBUTING.md) · [Project issues](https://github.com/PITANT-Industries/opc-ua-pqc/issues) · [Security policy](SECURITY.md)
 
 ## Upstream open62541
 
